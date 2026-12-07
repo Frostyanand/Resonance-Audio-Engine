@@ -1,17 +1,17 @@
-# Jarvis Audio Intelligence Engine — Complete Setup, Core Integration & Agent Guide
+# Resonance Audio Engine — Complete Setup, Core Integration & Agent Guide
 
-This guide gives developers and AI agents everything needed to clone **Jarvis-Audio-Engine** onto any Windows machine (either standalone or inside `Jarvis-Automation/modules/`), provision hardware-appropriate models and isolated Python environments, run live voice/telephony/meeting/music workflows, and connect via **Jarvis Core** + MCP.
+This guide gives developers and AI agents everything needed to clone **Resonance-Audio-Engine** onto any Windows machine as an independent plug-and-use audio microservice (or inside an orchestrator like `Jarvis-Automation/modules/`), provision hardware-appropriate models and isolated Python environments, run live voice/telephony/meeting/music workflows, and connect via **Core runtime** + MCP.
 
 ---
 
 ## 1. Supported Directory Layouts
 
-Audio Engine automatically adapts its paths depending on where it runs:
+Resonance Audio Engine automatically adapts its paths depending on where it runs:
 
-### A. Standalone Repository Clone (New PC / Remote Development)
+### A. Standalone Repository Clone (New PC / Independent Microservice)
 ```text
-Jarvis-Audio-Engine/
-├── core/                              # Embedded Jarvis Core broker & toolchain (bootstrapped by SETUP.bat)
+Resonance-Audio-Engine/
+├── core/                              # Embedded Core runtime broker & toolchain (bootstrapped by SETUP.bat)
 │   ├── bin/jarvis-core.exe            # Compiled by SETUP.bat / core\SETUP.bat
 │   ├── toolchain/uv.exe + python/     # Zero-host-install Python manager & CPython 3.11
 │   └── cache/uv/
@@ -33,10 +33,10 @@ Jarvis-Audio-Engine/
 └── SETUP.bat / CHECK.bat / START.bat / STOP.bat / PTT_CHAT.bat / MCP_SERVER.bat
 ```
 
-### B. Inside `Jarvis-Automation` (Multi-Module Workspace)
+### B. Hosted Inside an Orchestrator (`modules/audio-engine/`)
 ```text
-Jarvis-Automation/
-├── core/                              # Shared Jarvis Core broker (:11440)
+<OrchestratorRoot>/
+├── core/                              # Shared Core broker (:11440)
 ├── workspaces/audio-engine/           # Isolated runtime state
 └── modules/audio-engine/              # Keeps internal models/ and .venv-* locally
 ```
@@ -57,8 +57,8 @@ Jarvis-Automation/
 
 ### 1. Clone & Bootstrap
 ```powershell
-git clone git@github-Frostyanand:Frostyanand/Jarvis-Audio-Engine.git
-cd Jarvis-Audio-Engine
+git clone https://github.com/Frostyanand/Resonance-Audio-Engine.git
+cd Resonance-Audio-Engine
 .\SETUP.bat
 ```
 What `SETUP.bat` (`scripts\setup.ps1`) performs step-by-step:
