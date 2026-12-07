@@ -1,0 +1,7 @@
+# Isolated Meeting Transcription & Diarization environment (.venv-meeting)
+# Provisioned for OpenMOSS-Team/MOSS-Transcribe-Diarize (CUDA GPU).
+torch>=2.5.0
+transformers>=4.49.0
+accelerate>=1.0.0
+soundfile>=0.12.1
+numpy>=1.26.0,<2.3.0

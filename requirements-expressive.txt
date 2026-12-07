@@ -1,0 +1,9 @@
+# Isolated Expressive & Voice Cloning environment (.venv-expressive)
+# Provisioned separately from .venv-speech to keep live CPU speech startup lean.
+torch>=2.5.0
+transformers>=4.49.0
+accelerate>=1.0.0
+soundfile>=0.12.1
+numpy>=1.26.0,<2.3.0
+# Optional backend package for Qwen3-TTS 0.6B/1.7B CustomVoice & Base:
+qwen-tts>=0.0.1

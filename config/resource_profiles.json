@@ -1,0 +1,135 @@
+{
+  "schema_version": "1.0",
+  "profiles": {
+    "cpu_only": {
+      "label": "CPU-Only Fallback (0 MB VRAM)",
+      "description": "Runs Silero VAD, Qwen3-ASR 0.6B INT8 / Faster-Whisper Small, and Kokoro/Indic Tiny completely on CPU.",
+      "min_vram_mb": 0,
+      "min_ram_mb": 4096,
+      "live_voice": {
+        "vad_model": "silero-vad-v5",
+        "asr_model": "qwen3-asr-0.6b-int8",
+        "asr_comparator": "faster-whisper-small",
+        "asr_device": "cpu",
+        "tts_model": "kokoro-int8-en",
+        "tts_fallback": "indic-tiny-tts-english",
+        "tts_device": "cpu",
+        "concurrent_with_master": true,
+        "core_lease_mode": "cpu-only",
+        "priority": 95
+      },
+      "recommended_core_models": ["silero-vad-v5", "qwen3-asr-0.6b-int8", "faster-whisper-small", "kokoro-int8-en", "indic-tiny-tts-english"],
+      "optional_upgrade_models": []
+    },
+    "laptop_6gb": {
+      "label": "Laptop Hybrid Tier (4-8 GB VRAM, e.g. RTX 4050 6 GB)",
+      "description": "Co-resident zero-VRAM CPU speech loop alongside local Master LLM, plus exclusive GPU leases for expressive TTS, meetings, or music.",
+      "min_vram_mb": 4000,
+      "min_ram_mb": 8192,
+      "live_voice": {
+        "vad_model": "silero-vad-v5",
+        "asr_model": "qwen3-asr-0.6b-int8",
+        "asr_comparator": "faster-whisper-small",
+        "asr_device": "cpu",
+        "tts_model": "kokoro-int8-en",
+        "tts_fallback": "indic-tiny-tts-english",
+        "tts_device": "cpu",
+        "concurrent_with_master": true,
+        "core_lease_mode": "gpu-slot-light",
+        "priority": 95
+      },
+      "expressive_tts": {
+        "model": "qwen3-tts-0.6b-custom",
+        "device": "cuda",
+        "exclusive_if_master_loaded": true
+      },
+      "meeting_diarization": {
+        "model": "moss-transcribe-diarize",
+        "device": "cuda",
+        "exclusive": true
+      },
+      "music_generation": {
+        "model": "ace-step-1.5-turbo",
+        "device": "cuda",
+        "exclusive": true,
+        "min_ram_mb": 4500
+      },
+      "recommended_core_models": ["silero-vad-v5", "qwen3-asr-0.6b-int8", "faster-whisper-small", "kokoro-int8-en", "indic-tiny-tts-english"],
+      "optional_upgrade_models": ["moss-tts-nano-100m", "qwen3-tts-0.6b-custom", "moss-transcribe-diarize", "ace-step-1.5-turbo"]
+    },
+    "mid_12gb": {
+      "label": "Mid GPU Tier (10-18 GB VRAM, e.g. RTX 3060/4070 12 GB)",
+      "description": "Co-resident GPU ASR (Qwen3-ASR 0.6B / Whisper Turbo) + GPU expressive TTS (Qwen3-TTS 0.6B) alongside Master LLM.",
+      "min_vram_mb": 10000,
+      "min_ram_mb": 16384,
+      "live_voice": {
+        "vad_model": "silero-vad-v5",
+        "asr_model": "qwen3-asr-0.6b-hf",
+        "asr_comparator": "faster-whisper-large-v3-turbo",
+        "asr_device": "cuda",
+        "tts_model": "qwen3-tts-0.6b-custom",
+        "tts_fallback": "kokoro-int8-en",
+        "tts_device": "cuda",
+        "concurrent_with_master": true,
+        "core_lease_mode": "gpu-slot",
+        "vram_est_mb": 4200,
+        "priority": 95
+      },
+      "expressive_tts": {
+        "model": "qwen3-tts-0.6b-base",
+        "device": "cuda",
+        "exclusive_if_master_loaded": false
+      },
+      "meeting_diarization": {
+        "model": "moss-transcribe-diarize",
+        "device": "cuda",
+        "exclusive": false
+      },
+      "music_generation": {
+        "model": "ace-step-1.5-turbo",
+        "device": "cuda",
+        "exclusive": true,
+        "min_ram_mb": 4500
+      },
+      "recommended_core_models": ["silero-vad-v5", "qwen3-asr-0.6b-hf", "faster-whisper-large-v3-turbo", "kokoro-int8-en", "qwen3-tts-0.6b-custom"],
+      "optional_upgrade_models": ["qwen3-tts-0.6b-base", "moss-transcribe-diarize", "ace-step-1.5-turbo"]
+    },
+    "workstation_24gb": {
+      "label": "Workstation Flagship Tier (20+ GB VRAM, e.g. RTX 3090/4090/5090)",
+      "description": "Full co-resident flagship pipeline: Qwen3-ASR 1.7B + Whisper Turbo + Qwen3-TTS cloning/expressive concurrent with 30B+ MoE Master.",
+      "min_vram_mb": 20000,
+      "min_ram_mb": 24576,
+      "live_voice": {
+        "vad_model": "silero-vad-v5",
+        "asr_model": "qwen3-asr-1.7b-hf",
+        "asr_comparator": "faster-whisper-large-v3-turbo",
+        "asr_device": "cuda",
+        "tts_model": "qwen3-tts-0.6b-custom",
+        "tts_fallback": "kokoro-int8-en",
+        "tts_device": "cuda",
+        "concurrent_with_master": true,
+        "core_lease_mode": "gpu-slot",
+        "vram_est_mb": 6500,
+        "priority": 95
+      },
+      "expressive_tts": {
+        "model": "qwen3-tts-0.6b-base",
+        "device": "cuda",
+        "exclusive_if_master_loaded": false
+      },
+      "meeting_diarization": {
+        "model": "moss-transcribe-diarize",
+        "device": "cuda",
+        "exclusive": false
+      },
+      "music_generation": {
+        "model": "ace-step-1.5-turbo",
+        "device": "cuda",
+        "exclusive": false,
+        "min_ram_mb": 4500
+      },
+      "recommended_core_models": ["silero-vad-v5", "qwen3-asr-1.7b-hf", "faster-whisper-large-v3-turbo", "kokoro-int8-en", "qwen3-tts-0.6b-custom", "qwen3-tts-0.6b-base"],
+      "optional_upgrade_models": ["moss-transcribe-diarize", "ace-step-1.5-turbo"]
+    }
+  }
+}

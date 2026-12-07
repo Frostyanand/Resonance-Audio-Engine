@@ -1,0 +1,11 @@
+# Isolated Creative Audio & Music Generation environment (.venv-music)
+# Provisioned for ACE-Step 1.5 (2B Turbo / 4B XL) on CUDA GPUs.
+torch>=2.5.0
+torchaudio>=2.5.0
+transformers>=4.49.0
+accelerate>=1.0.0
+diffusers>=0.32.0
+soundfile>=0.12.1
+numpy>=1.26.0,<2.3.0
+# Optional official ACE-Step package when installed from PyPI/GitHub:
+# acestep>=1.5.0
