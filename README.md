@@ -1,5 +1,7 @@
 # Jarvis Audio Intelligence Engine
 
+> **Developer & Agent Onboarding:** See [SETUP_GUIDE.md](SETUP_GUIDE.md) for complete directory structures, standalone vs. `Jarvis-Automation` layouts, hardware-tier models, Core P0 leasing, and MCP API documentation.
+
 Hardware-adaptive, local-first speech, companion, telephony, meeting diarization, and music/SFX module — built to run either **standalone** (via its bundled `core/` + `workspace/`) or inside **Jarvis-Automation** (`../../core/` + `../../workspaces/audio-engine/`).
 
 ## Quick Start on Any Windows Machine
