@@ -278,3 +278,53 @@ def test_dsp_api_job_cli_mcp_and_stems_contract(
         assert sp.is_file() and sp.stat().st_size > 1000
     # Verify Core lease released cleanly afterwards
     assert get_studio_runtime().resources.list_leases() == []
+
+
+def test_gtcrn_raw_vs_mastered_and_multi_noise_enhancement(
+    isolated_dsp_env: tuple[Path, str], tmp_path: Path
+) -> None:
+    """Verify raw GTCRN separation from mastering and positive SI-SNR/SNR gains on stationary/pink noise."""
+    from studio.dsp import classify_dsp_stages, compute_enhancement_metrics
+
+    rt = get_studio_runtime()
+    clean_wav = STAGED_DIR / "tts" / "indic-tiny-tts-english" / "samples" / "male_1.wav"
+    clean, sr = sf.read(str(clean_wav), dtype="float32")
+    if clean.ndim > 1:
+        clean = clean[:, 0]
+    clean = clean[: min(len(clean), sr * 3)]
+
+    rng = np.random.default_rng(42)
+    rms_c = float(np.sqrt(np.mean(clean.astype(np.float64) ** 2))) + 1e-12
+
+    for noise_kind, snr_db in (("white", 5.0), ("white", 10.0), ("pink", 5.0)):
+        raw_noise = rng.standard_normal(len(clean)).astype(np.float64)
+        if noise_kind == "pink":
+            # 1/f spectral shaping via cumulative damped filter
+            raw_noise = np.cumsum(raw_noise)
+            raw_noise = raw_noise - np.linspace(raw_noise[0], raw_noise[-1], len(raw_noise))
+        raw_noise /= float(np.sqrt(np.mean(raw_noise**2))) + 1e-12
+        noise_scale = rms_c / (10.0 ** (snr_db / 20.0))
+        noisy = (clean + noise_scale * raw_noise).astype(np.float32)
+
+        noisy_wav = tmp_path / f"noisy_{noise_kind}_{int(snr_db)}.wav"
+        sf.write(str(noisy_wav), noisy, sr, subtype="FLOAT")
+
+        raw_res = rt.dsp.process_audio(audio_path=str(noisy_wav), profile="denoise_raw")
+        assert raw_res["ok"] is True
+        assert any("gtcrn_neural_denoise" in s for s in raw_res["stages_applied"])
+        assert set(raw_res["stage_categories"].keys()) == {"denoising"}
+        raw_out, _ = sf.read(str(raw_res["output_path"]), dtype="float32")
+        m_raw = compute_enhancement_metrics(clean, noisy, raw_out, sr)
+        assert m_raw["sisnr_gain_db"] > 2.5, f"{noise_kind}@{snr_db}dB raw metrics={m_raw}"
+        assert m_raw["snr_gain_db"] > 2.5
+
+    # Full narration profile preserves independent raw_denoised artifact + categorized graph
+    noisy_10 = tmp_path / "noisy_white_10.wav"
+    mast_res = rt.dsp.process_audio(audio_path=str(noisy_10), profile="narration")
+    assert mast_res["ok"] is True
+    assert mast_res["raw_denoised_path"] and Path(mast_res["raw_denoised_path"]).is_file()
+    assert mast_res["raw_denoised_artifact_uri"]
+    cats = classify_dsp_stages(mast_res["stages_applied"])
+    assert "denoising" in cats
+    assert "loudness_normalization" in cats
+    assert "mastering" in cats

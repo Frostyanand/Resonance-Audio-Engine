@@ -244,3 +244,80 @@ def test_realtime_p0_turn_websocket_and_latency_benchmark(isolated_rt_env: tuple
 
     rt.workers.shutdown_all()
     assert rt.resources.list_leases() == []
+
+
+def test_realtime_full_utterance_streaming_lifecycle_and_stage_latencies(
+    isolated_rt_env: tuple[Path, str],
+) -> None:
+    """Verify incremental partial/segment_final/final_transcript events, stage latencies, and tail flush."""
+    nptel_000 = JARVIS_ROOT / "workspaces" / "audio-engine" / "test_corpus" / "indian_english" / "nptel_000.wav"
+    nptel_001 = JARVIS_ROOT / "workspaces" / "audio-engine" / "test_corpus" / "indian_english" / "nptel_001.wav"
+    assert nptel_000.is_file() and nptel_001.is_file()
+
+    p0, sr0 = sf.read(str(nptel_000), dtype="float32")
+    p1, sr1 = sf.read(str(nptel_001), dtype="float32")
+    if p0.ndim > 1:
+        p0 = p0[:, 0]
+    if p1.ndim > 1:
+        p1 = p1[:, 0]
+    # Combine two distinct utterances separated by 0.9s silence to exercise multi-segment streaming ASR
+    silence = np.zeros(int(0.9 * sr0), dtype=np.float32)
+    combined = np.concatenate([p0, silence, p1[: min(len(p1), sr1 * 4)]])
+    pcm16_b64 = base64.b64encode(np.clip(combined * 32767.0, -32768, 32767).astype(np.int16).tobytes()).decode("ascii")
+
+    client = TestClient(app)
+    rt = get_studio_runtime()
+    r_start = client.post(
+        "/api/v1/conversation/start",
+        json={"voice_id": "jarvis_indian_en", "asr_model_id": "studio/qwen3-asr-0.6b-int8"},
+    )
+    assert r_start.status_code == 200
+    sid = r_start.json()["session_id"]
+
+    with client.websocket_connect(f"/api/v1/ws/conversation/{sid}") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json(
+            {
+                "type": "turn",
+                "pcm16_b64": pcm16_b64,
+                "sample_rate": sr0,
+                "assistant_reply": "Understood.",
+            }
+        )
+        events: list[dict[str, Any]] = []
+        done_pkt: dict[str, Any] = {}
+        while True:
+            pkt = ws.receive_json()
+            events.append(pkt)
+            if pkt["type"] == "turn_done":
+                done_pkt = pkt
+                break
+
+        ev_types = [e["type"] for e in events]
+        assert "partial_transcript" in ev_types
+        assert "segment_final" in ev_types
+        assert "final_transcript" in ev_types
+        assert "turn_complete" in ev_types
+
+        final_ev = next(e for e in events if e["type"] == "final_transcript")
+        full_txt = final_ev["text"].lower()
+        assert "simultaneously" in full_txt and ("r3" in full_txt or "r three" in full_txt or "three" in full_txt)
+        assert "acetic" in full_txt or "protein" in full_txt
+        assert len(final_ev["segments"]) >= 2
+
+        lat = done_pkt["stage_latencies_ms"]
+        for k in ("vad_ms", "asr_ms", "responder_ms", "tts_ttfa_ms", "tts_total_ms", "total_turn_ms"):
+            assert k in lat and float(lat[k]) >= 0.0
+
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json()["type"] == "stopped"
+
+    # Also verify /devices exposes builtin_mic alias alongside builtin_microphone
+    dev_resp = client.get("/api/v1/devices")
+    assert dev_resp.status_code == 200
+    dev_data = dev_resp.json()
+    assert dev_data["builtin_microphone"] is not None
+    assert dev_data["builtin_mic"] is not None
+
+    rt.workers.shutdown_all()
+    assert rt.resources.list_leases() == []

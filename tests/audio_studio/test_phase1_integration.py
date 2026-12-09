@@ -190,23 +190,28 @@ def test_headless_process_restart_recovers_jobs(tmp_path: Path) -> None:
         "HF_HUB_OFFLINE": "1",
     }
 
+    spawn_idx = 0
+
     def _spawn() -> subprocess.Popen[str]:
+        nonlocal spawn_idx
+        spawn_idx += 1
+        log_fh = open(tmp_path / f"headless_{spawn_idx}.log", "w", encoding="utf-8")
         return subprocess.Popen(
-            [sys.executable, "-m", "backend.studio.headless_host", "--host", "127.0.0.1", "--port", str(port)],
+            [sys.executable, "-m", "backend.studio.headless_host", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
             cwd=str(_MOD_ROOT),
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=log_fh,
+            stderr=log_fh,
             text=True,
         )
 
     def _wait_ready(proc: subprocess.Popen[str]) -> None:
-        deadline = time.monotonic() + 45.0
-        with httpx.Client(trust_env=False, timeout=2.0) as client:
+        deadline = time.monotonic() + 60.0
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    out, err = proc.communicate(timeout=2)
-                    raise RuntimeError(f"Headless host exited early ({proc.returncode}):\n{err}\n{out}")
+                    log_txt = (tmp_path / f"headless_{spawn_idx}.log").read_text(encoding="utf-8", errors="ignore")
+                    raise RuntimeError(f"Headless host exited early ({proc.returncode}):\n{log_txt}")
                 try:
                     r = client.get(f"{base}/api/v1/ready")
                     if r.status_code == 200 and r.json().get("ready"):

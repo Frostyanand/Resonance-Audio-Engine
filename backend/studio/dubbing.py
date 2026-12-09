@@ -22,7 +22,7 @@ from .diarization import MeetingDiarizationService
 from .dsp import StudioDspService, _time_stretch_ffmpeg
 from .errors import StudioError
 from .paths import StudioPaths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest
+from .resource_adapter import LeaseRequest, ResourceManager
 from .subtitles import segments_to_srt, segments_to_vtt
 from .tts import SpeechSynthesizer
 from .vad import _find_ffmpeg_exe
@@ -132,7 +132,7 @@ class DubbingAndLongformService:
         tts: SpeechSynthesizer,
         voices: VoiceProfileRegistry,
         dsp: StudioDspService,
-        resources: CoreResourceAdapter,
+        resources: ResourceManager,
     ) -> None:
         self.paths = paths
         self.artifacts = artifacts

@@ -113,6 +113,21 @@ export default defineConfig({
       strictPort: true,
       // Dev counterpart of main's app:// proxy (CONTRACT.md, same-origin API rule).
       proxy: {
+        '/api/v1/ws': {
+          target: 'http://127.0.0.1:' + (process.env.OMNIVOICE_PORT || DEFAULT_BACKEND_PORT),
+          changeOrigin: true,
+          ws: true,
+          configure(proxy) {
+            proxy.on('proxyReqWs', (outgoing, incoming) => {
+              const port = rendererPort;
+              const origin = incoming.headers.origin;
+              if (origin === `http://localhost:${port}` || origin === `http://127.0.0.1:${port}`) {
+                outgoing.removeHeader('origin');
+                outgoing.removeHeader('referer');
+              }
+            });
+          },
+        },
         '/api/ws': {
           target: 'http://127.0.0.1:' + (process.env.OMNIVOICE_PORT || DEFAULT_BACKEND_PORT),
           changeOrigin: true,

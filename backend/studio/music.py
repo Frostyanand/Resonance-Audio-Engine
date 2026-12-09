@@ -18,7 +18,7 @@ from .dsp import StudioDspService, measure_audio_qc
 from .errors import StudioError
 from .model_registry import ModelRegistry
 from .paths import StudioPaths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest
+from .resource_adapter import LeaseRequest, ResourceManager
 from .worker_supervisor import WorkerSupervisor
 
 MUSIC_SAMPLE_RATE = 44100
@@ -141,7 +141,7 @@ class MusicAndSfxService:
         cache: StudioCacheManager,
         dsp: StudioDspService,
         artifacts: ArtifactStore,
-        resources: CoreResourceAdapter,
+        resources: ResourceManager,
         workers: WorkerSupervisor | None = None,
     ) -> None:
         self.paths = paths

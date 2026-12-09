@@ -923,9 +923,13 @@ def create_mcp_server(app=None):
                 params=_http_backend_params(request),
             )
         base = _api_base()
+        from urllib.parse import urlparse
+        parsed = urlparse(base)
+        is_loopback = (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
         return httpx.AsyncClient(
             base_url=base, timeout=timeout, headers=_http_backend_headers(request, base),
             params=_http_backend_params(request),
+            trust_env=not is_loopback,
         )
 
     async def _api_get(path: str, params: dict | None = None):

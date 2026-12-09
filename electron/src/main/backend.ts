@@ -2397,7 +2397,9 @@ export class BackendSupervisor extends EventEmitter<{
     );
   }
 
-  websocketUrl(path: '/ws/transcribe' | '/ws/events' | '/ws/tts'): Promise<string> {
+  websocketUrl(
+    path: '/ws/transcribe' | '/ws/events' | '/ws/tts' | `/api/v1/ws/${string}`,
+  ): Promise<string> {
     return remoteWebSocketUrl(this.baseUrl, path, this.remoteUrl ? this.activeSession() : null);
   }
 

@@ -17,7 +17,7 @@ import soundfile as sf
 from .asr import AudioTranscriber
 from .errors import StudioError
 from .paths import StudioPaths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest
+from .resource_adapter import LeaseRequest, ResourceManager
 
 
 @dataclass(frozen=True)
@@ -283,7 +283,7 @@ def _measure_ram_mb() -> int:
 def run_asr_indian_english_benchmark(
     paths: StudioPaths,
     transcriber: AudioTranscriber,
-    resources: CoreResourceAdapter,
+    resources: ResourceManager,
     *,
     candidates: list[tuple[str, str]] | None = None,
     test_coresidency: bool = True,

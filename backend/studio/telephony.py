@@ -23,7 +23,7 @@ from .asr import AudioTranscriber
 from .db import StudioDatabase
 from .errors import StudioError
 from .paths import StudioPaths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest, ResourceLease
+from .resource_adapter import LeaseRequest, ResourceLease, ResourceManager
 from .tts import SpeechSynthesizer
 from .voice_profiles import VoiceProfileRegistry
 
@@ -563,7 +563,7 @@ class TelephonyService:
         asr: AudioTranscriber,
         tts: SpeechSynthesizer,
         voices: VoiceProfileRegistry,
-        resources: CoreResourceAdapter,
+        resources: ResourceManager,
     ) -> None:
         self.paths = paths
         self.db = db
@@ -783,55 +783,56 @@ class TelephonyService:
             artifact_uris: list[str] = json.loads(row["artifact_uris_json"] or "[]")
 
             decoded_text = caller_text.strip()
-            if audio_b64 and not decoded_text:
-                raw_bytes = base64.b64decode(audio_b64)
-                pcm16k = decode_telephony_frame(raw_bytes, encoding=audio_encoding, sample_rate=sample_rate)
-                tmp_wav = self.paths.artifacts_dir / "telephony" / f"{call_id}_{int(time.time() * 1000)}.wav"
-                tmp_wav.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    sf.write(str(tmp_wav), pcm16k, 16000, subtype="PCM_16")
-                    asr_out = self.asr.transcribe_file(tmp_wav, model_id=asr_model_id, export_formats=[])
-                    decoded_text = str(asr_out.get("text") or "").strip()
-                finally:
-                    tmp_wav.unlink(missing_ok=True)
+            with self.resources.p0_session_scope(priority=100, protected_p0=True):
+                if audio_b64 and not decoded_text:
+                    raw_bytes = base64.b64decode(audio_b64)
+                    pcm16k = decode_telephony_frame(raw_bytes, encoding=audio_encoding, sample_rate=sample_rate)
+                    tmp_wav = self.paths.artifacts_dir / "telephony" / f"{call_id}_{int(time.time() * 1000)}.wav"
+                    tmp_wav.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        sf.write(str(tmp_wav), pcm16k, 16000, subtype="PCM_16")
+                        asr_out = self.asr.transcribe_file(tmp_wav, model_id=asr_model_id, export_formats=[])
+                        decoded_text = str(asr_out.get("text") or "").strip()
+                    finally:
+                        tmp_wav.unlink(missing_ok=True)
 
-            in_disclosure = cur == CallState.DISCLOSURE
-            agent_turns = sum(1 for item in transcript if item.get("role") == "recipient")
-            decision = self.agent.decide_next_turn(
-                brief,
-                decoded_text,
-                in_disclosure=in_disclosure,
-                goals_idx=min(max(0, agent_turns - 1), max(0, len(brief.goal) - 1)),
-                history=transcript,
-            )
-
-            if decision.recording_consent_granted is not None:
-                rec_consent = decision.recording_consent_granted
-            if decoded_text:
-                transcript.append({"role": "recipient", "text": redact_telephony_secrets(decoded_text)})
-            if decision.note:
-                notes.append(redact_telephony_secrets(decision.note))
-
-            transcript.append({"role": "agent", "text": decision.utterance, "action": decision.action})
-
-            if decision.recipient_opted_out:
-                self.record_dnc(brief.recipient.phone_e164, reason="recipient_opt_out", call_id=call_id)
-
-            outbound_audio_b64 = ""
-            if synthesize_reply and decision.utterance:
-                self._validate_phone_voice_policy(brief.voice_id)
-                tts_out = self.tts.synthesize(
-                    decision.utterance,
-                    voice_id=brief.voice_id,
-                    context="phone_call",
-                    emotion="warm",
+                in_disclosure = cur == CallState.DISCLOSURE
+                agent_turns = sum(1 for item in transcript if item.get("role") == "recipient")
+                decision = self.agent.decide_next_turn(
+                    brief,
+                    decoded_text,
+                    in_disclosure=in_disclosure,
+                    goals_idx=min(max(0, agent_turns - 1), max(0, len(brief.goal) - 1)),
+                    history=transcript,
                 )
-                artifact_uris.extend(tts_out.get("artifact_uris") or [])
-                wav_path = str(tts_out.get("audio_path") or "")
-                if wav_path and Path(wav_path).is_file():
-                    pcm_tts, tts_sr = sf.read(wav_path, dtype="float32")
-                    encoded_bytes = encode_telephony_frame(pcm_tts, int(tts_sr), encoding=audio_encoding, dst_sr=sample_rate)
-                    outbound_audio_b64 = base64.b64encode(encoded_bytes).decode("ascii")
+
+                if decision.recording_consent_granted is not None:
+                    rec_consent = decision.recording_consent_granted
+                if decoded_text:
+                    transcript.append({"role": "recipient", "text": redact_telephony_secrets(decoded_text)})
+                if decision.note:
+                    notes.append(redact_telephony_secrets(decision.note))
+
+                transcript.append({"role": "agent", "text": decision.utterance, "action": decision.action})
+
+                if decision.recipient_opted_out:
+                    self.record_dnc(brief.recipient.phone_e164, reason="recipient_opt_out", call_id=call_id)
+
+                outbound_audio_b64 = ""
+                if synthesize_reply and decision.utterance:
+                    self._validate_phone_voice_policy(brief.voice_id)
+                    tts_out = self.tts.synthesize(
+                        decision.utterance,
+                        voice_id=brief.voice_id,
+                        context="phone_call",
+                        emotion="warm",
+                    )
+                    artifact_uris.extend(tts_out.get("artifact_uris") or [])
+                    wav_path = str(tts_out.get("audio_path") or "")
+                    if wav_path and Path(wav_path).is_file():
+                        pcm_tts, tts_sr = sf.read(wav_path, dtype="float32")
+                        encoded_bytes = encode_telephony_frame(pcm_tts, int(tts_sr), encoding=audio_encoding, dst_sr=sample_rate)
+                        outbound_audio_b64 = base64.b64encode(encoded_bytes).decode("ascii")
 
             outcome = row["outcome"]
             next_state = cur

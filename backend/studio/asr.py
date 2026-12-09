@@ -49,7 +49,14 @@ class AudioTranscriber:
         self.artifacts = artifacts
 
     def resolve_default_asr_model(self) -> str:
-        """Return empirically selected ASR model if benchmarked, else `DEFAULT_ASR_MODEL_ID`."""
+        """Return user/profile-selected ASR model if active, else empirically benchmarked or `DEFAULT_ASR_MODEL_ID`."""
+        try:
+            active_sel = self.registry.get_active_selections().get("asr") or {}
+            cand = str(active_sel.get("model_id") or "").strip()
+            if active_sel.get("source") == "user_selection" and cand and self.registry.get_model(cand) is not None:
+                return cand
+        except Exception:
+            pass
         choice_file = self.paths.data_dir / "benchmarks" / "asr_default.json"
         if choice_file.is_file():
             try:
@@ -59,7 +66,11 @@ class AudioTranscriber:
                     return cand
             except Exception:
                 pass
-        return DEFAULT_ASR_MODEL_ID
+        try:
+            resolved = self.registry.resolve_capability("asr")
+            return str(resolved.get("model_id") or DEFAULT_ASR_MODEL_ID)
+        except Exception:
+            return DEFAULT_ASR_MODEL_ID
 
     def _ensure_installed(self, model_id: str) -> dict[str, Any]:
         info = self.registry.get_model(model_id)
@@ -84,7 +95,13 @@ class AudioTranscriber:
         return info
 
     def _get_vad_segmenter(self) -> SileroVadSegmenter:
-        vad_info = self._ensure_installed("studio/silero-vad-v5")
+        vad_id = "studio/silero-vad-v5"
+        try:
+            vad_res = self.registry.resolve_capability("vad")
+            vad_id = str(vad_res.get("model_id") or vad_id)
+        except Exception:
+            pass
+        vad_info = self._ensure_installed(vad_id)
         onnx_path = Path(vad_info["local_path"]) / "silero_vad_v5.onnx"
         return SileroVadSegmenter(onnx_path)
 
@@ -110,8 +127,17 @@ class AudioTranscriber:
     ) -> dict[str, Any]:
         """Transcribe an audio/video file with VAD segmentation, chunk cache, and Core-leased worker."""
         t0 = time.perf_counter()
-        chosen_model = self.resolve_default_asr_model() if model_id in {"", "auto"} else model_id
+        backend_selection: dict[str, Any] | None = None
+        if model_id in {"", "auto"}:
+            chosen_model = self.resolve_default_asr_model()
+        else:
+            chosen_model = model_id
         model_info = self._ensure_installed(chosen_model)
+        try:
+            cap_res = self.registry.resolve_capability("asr", preferred_model_id=chosen_model, preferred_device=device)
+            backend_selection = cap_res.get("backend_selection")
+        except Exception:
+            backend_selection = None
 
         samples, sr, norm_meta = load_normalized_audio_16k(audio_path, cache=self.cache)
         _ = sr
@@ -150,7 +176,10 @@ class AudioTranscriber:
 
         target_dev = device
         if target_dev == "auto":
-            target_dev = "cpu" if int(model_info.get("vram_est_mb", 0)) == 0 else "cuda"
+            if backend_selection and backend_selection.get("selected_device") not in {None, "", "none"}:
+                target_dev = str(backend_selection["selected_device"])
+            else:
+                target_dev = "cpu" if int(model_info.get("vram_est_mb", 0)) == 0 else "cuda"
 
         resolved_device = target_dev
         all_segments: list[dict[str, Any]] = []
@@ -280,6 +309,7 @@ class AudioTranscriber:
             "cache_hits": cache_hits,
             "normalized_cache_hit": bool(norm_meta.get("cache_hit")),
             "selected_model": chosen_model,
+            "backend_selection": backend_selection,
             "artifact_uris": [],
         }
 

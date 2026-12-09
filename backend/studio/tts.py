@@ -26,7 +26,7 @@ from .prosody import (
     map_segment_for_adapter,
     parse_delivery_plan,
 )
-from .resource_adapter import CoreResourceAdapter
+from .resource_adapter import ResourceManager
 from .vad import _find_ffmpeg_exe
 from .voice_profiles import VoiceProfileRegistry
 from .worker_supervisor import WorkerSupervisor
@@ -144,8 +144,26 @@ class SpeechSynthesizer:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         profile = self.voices.resolve_voice(voice_id, context=context)
-        chosen_model = (model_id or profile["backend_model"] or "studio/kokoro-int8-en").strip()
+        active_tts = ""
+        if not model_id and profile.get("kind") == "preset":
+            try:
+                sel = self.registry.get_active_selections().get("tts") or {}
+                if sel.get("source") == "user_selection" and sel.get("model_id"):
+                    active_tts = str(sel["model_id"])
+            except Exception:
+                active_tts = ""
+        chosen_model = (model_id or profile["backend_model"] or active_tts or "studio/kokoro-int8-en").strip()
         self._ensure_installed(chosen_model)
+        resolved_device = device
+        backend_selection: dict[str, Any] | None = None
+        try:
+            cap_name = "voice_cloning" if profile.get("kind") == "cloned" else "tts"
+            cap_res = self.registry.resolve_capability(cap_name, preferred_model_id=chosen_model, preferred_device=device)
+            backend_selection = cap_res.get("backend_selection")
+            if resolved_device == "auto" and backend_selection and backend_selection.get("selected_device") not in {None, "", "none"}:
+                resolved_device = str(backend_selection["selected_device"])
+        except Exception:
+            backend_selection = None
 
         conditioning, cond_cache_hit = self.voices.get_or_warm_conditioning(profile)
 
@@ -173,7 +191,7 @@ class SpeechSynthesizer:
                 ) from exc
 
         # Ensure isolated warm worker loaded cleanly under Jarvis Core
-        self.workers.load_model(chosen_model, device=device, task_type="tts")
+        self.workers.load_model(chosen_model, device=resolved_device, task_type="tts")
 
         chunks_pcm: list[tuple[np.ndarray, int, int]] = []
         control_mappings: list[dict[str, Any]] = []
@@ -265,6 +283,7 @@ class SpeechSynthesizer:
             "voice_kind": profile["kind"],
             "model_id": chosen_model,
             "selected_model": chosen_model,
+            "backend_selection": backend_selection,
             "sample_rate": TARGET_TTS_SAMPLE_RATE,
             "duration_s": audio_dur_s,
             "first_audio_ms": first_audio_ms or round(total_s * 1000.0, 2),
@@ -283,7 +302,7 @@ class SpeechSynthesizer:
 def benchmark_tts_engines(
     paths: StudioPaths,
     tts: SpeechSynthesizer,
-    resources: CoreResourceAdapter,
+    resources: ResourceManager,
     *,
     cycles: int = 3,
 ) -> dict[str, Any]:

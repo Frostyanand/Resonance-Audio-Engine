@@ -62,6 +62,11 @@ export default defineConfig({
       Number(process.env.OMNIVOICE_UI_PORT || process.env.VOICESTUDIO_UI_PORT) || DEFAULT_WEB_PORT,
     strictPort: true,
     proxy: {
+      '/api/v1/ws': {
+        target: `http://127.0.0.1:${backendPort}`,
+        changeOrigin: true,
+        ws: true,
+      },
       '/api/ws': {
         target: `http://127.0.0.1:${backendPort}`,
         changeOrigin: true,

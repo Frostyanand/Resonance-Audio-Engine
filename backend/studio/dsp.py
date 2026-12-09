@@ -19,14 +19,14 @@ from .artifacts import ArtifactStore
 from .cache import StudioCacheManager, build_cache_key
 from .errors import StudioError
 from .paths import StudioPaths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest
+from .resource_adapter import LeaseRequest, ResourceManager
 from .vad import _find_ffmpeg_exe
 
 DSP_PROFILES: dict[str, dict[str, Any]] = {
     "conversation": {
         "description": "Zero-reverb real-time speech clarity",
         "highpass_hz": 85.0,
-        "denoise_strength": 0.35,
+        "denoise_strength": 0.85,
         "target_lufs": -16.0,
         "true_peak_db": -1.5,
         "compressor": {"threshold_db": -18.0, "ratio": 2.2, "attack_ms": 8.0, "release_ms": 110.0},
@@ -36,7 +36,7 @@ DSP_PROFILES: dict[str, dict[str, Any]] = {
     "narration": {
         "description": "Broadcast/ACX clean voice mastering without artificial reverb",
         "highpass_hz": 75.0,
-        "denoise_strength": 0.45,
+        "denoise_strength": 0.85,
         "target_lufs": -16.0,
         "true_peak_db": -1.0,
         "compressor": {"threshold_db": -19.0, "ratio": 2.6, "attack_ms": 10.0, "release_ms": 130.0},
@@ -46,7 +46,7 @@ DSP_PROFILES: dict[str, dict[str, Any]] = {
     "dubbing": {
         "description": "Dialogue presence + strict true-peak cap for picture mix",
         "highpass_hz": 90.0,
-        "denoise_strength": 0.4,
+        "denoise_strength": 0.8,
         "target_lufs": -16.0,
         "true_peak_db": -1.0,
         "compressor": {"threshold_db": -17.0, "ratio": 2.8, "attack_ms": 6.0, "release_ms": 95.0},
@@ -56,12 +56,22 @@ DSP_PROFILES: dict[str, dict[str, Any]] = {
     "meeting": {
         "description": "Room noise & low-end rumble suppression for multi-talker capture",
         "highpass_hz": 95.0,
-        "denoise_strength": 0.55,
+        "denoise_strength": 0.9,
         "target_lufs": -16.0,
         "true_peak_db": -1.5,
         "compressor": {"threshold_db": -20.0, "ratio": 2.5, "attack_ms": 5.0, "release_ms": 100.0},
         "reverb": None,
         "preserve_stereo": True,
+    },
+    "denoise_raw": {
+        "description": "Pure neural GTCRN denoising without filtering, compression, or loudness mastering",
+        "highpass_hz": 0.0,
+        "denoise_strength": 1.0,
+        "target_lufs": None,
+        "true_peak_db": None,
+        "compressor": None,
+        "reverb": None,
+        "preserve_stereo": False,
     },
     "music": {
         "description": "Stereo-preserving transparent dynamic mastering",
@@ -165,6 +175,39 @@ def measure_audio_qc(samples: np.ndarray, sample_rate: int) -> dict[str, Any]:
     }
 
 
+_GTCRN_DENOISER_LOCK = threading.Lock()
+_GTCRN_DENOISER_CACHE: dict[str, Any] = {}
+
+
+def clear_gtcrn_cache() -> int:
+    """Release cached GTCRN denoiser instances (e.g. during runtime reset)."""
+    with _GTCRN_DENOISER_LOCK:
+        count = len(_GTCRN_DENOISER_CACHE)
+        _GTCRN_DENOISER_CACHE.clear()
+        return count
+
+
+def _get_gtcrn_denoiser(onnx_path: Path, provider: str = "cpu") -> Any:
+    """Return a cached sherpa_onnx GTCRN denoiser instance."""
+    key = f"{onnx_path.resolve()}::{provider}"
+    with _GTCRN_DENOISER_LOCK:
+        cached = _GTCRN_DENOISER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import sherpa_onnx
+
+        cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(
+            model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+                gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(onnx_path)),
+                num_threads=2,
+                provider=provider,
+            )
+        )
+        inst = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+        _GTCRN_DENOISER_CACHE[key] = inst
+        return inst
+
+
 def _neural_gtcrn_denoise(
     ch_frames: np.ndarray,
     sample_rate: int,
@@ -176,18 +219,9 @@ def _neural_gtcrn_denoise(
     if s <= 0.01 or not onnx_path.is_file():
         return ch_frames, False
     try:
-        import math
-        import sherpa_onnx
         from scipy.signal import resample_poly
 
-        cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(
-            model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
-                gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(onnx_path)),
-                num_threads=2,
-                provider="cpu",
-            )
-        )
-        denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+        denoiser = _get_gtcrn_denoiser(onnx_path, provider="cpu")
         target_sr = int(denoiser.sample_rate)
         out = np.empty_like(ch_frames, dtype=np.float32)
         for idx in range(ch_frames.shape[0]):
@@ -210,6 +244,112 @@ def _neural_gtcrn_denoise(
         return out, True
     except Exception:
         return ch_frames, False
+
+
+def _stage_category(stage_name: str) -> str:
+    low = str(stage_name).lower()
+    if "denoise" in low:
+        return "denoising"
+    if "highpass" in low or "filter" in low:
+        return "filtering"
+    if "compressor" in low:
+        return "compression"
+    if "time_stretch" in low:
+        return "time_stretch"
+    if "lufs_normalize" in low or "loudness_gain" in low:
+        return "loudness_normalization"
+    if "true_peak_limit" in low or "limiter" in low:
+        return "mastering"
+    if "bypass" in low:
+        return "passthrough"
+    return "enhancement"
+
+
+def classify_dsp_stages(stages_applied: list[str]) -> dict[str, list[str]]:
+    """Group applied stage labels into distinct DSP operational categories."""
+    grouped: dict[str, list[str]] = {}
+    for stage_name in stages_applied:
+        cat = _stage_category(stage_name)
+        grouped.setdefault(cat, []).append(stage_name)
+    return grouped
+
+
+def compute_enhancement_metrics(
+    clean_samples: np.ndarray,
+    noisy_samples: np.ndarray,
+    enhanced_samples: np.ndarray,
+    sample_rate: int,
+) -> dict[str, Any]:
+    """Compute objective enhancement quality metrics (SNR, SI-SNR, spectral convergence, optional STOI)."""
+    clean_1d = _ensure_2d(clean_samples)[0].astype(np.float64)
+    noisy_1d = _ensure_2d(noisy_samples)[0].astype(np.float64)
+    enh_1d = _ensure_2d(enhanced_samples)[0].astype(np.float64)
+    n = min(len(clean_1d), len(noisy_1d), len(enh_1d))
+    if n < 256:
+        raise StudioError("Audio too short for enhancement evaluation", error_code="audio_too_short", stage="dsp", status_code=400)
+    c = clean_1d[:n]
+    x = noisy_1d[:n]
+    y = enh_1d[:n]
+
+    def _snr(ref: np.ndarray, est: np.ndarray) -> float:
+        noise = est - ref
+        p_ref = float(np.sum(ref * ref)) + 1e-12
+        p_err = float(np.sum(noise * noise)) + 1e-12
+        return float(10.0 * math.log10(p_ref / p_err))
+
+    def _sisnr(ref: np.ndarray, est: np.ndarray) -> float:
+        r0 = ref - np.mean(ref)
+        e0 = est - np.mean(est)
+        dot = float(np.dot(e0, r0))
+        s_target = (dot / (float(np.dot(r0, r0)) + 1e-12)) * r0
+        e_noise = e0 - s_target
+        p_t = float(np.sum(s_target * s_target)) + 1e-12
+        p_n = float(np.sum(e_noise * e_noise)) + 1e-12
+        return float(10.0 * math.log10(p_t / p_n))
+
+    def _spec_conv(ref: np.ndarray, est: np.ndarray) -> float:
+        nperseg = min(512, len(ref))
+        _, _, z_ref = stft(ref, fs=sample_rate, nperseg=nperseg, noverlap=nperseg // 2)
+        _, _, z_est = stft(est, fs=sample_rate, nperseg=nperseg, noverlap=nperseg // 2)
+        m_ref = np.abs(z_ref)
+        m_est = np.abs(z_est)
+        denom = float(np.linalg.norm(m_ref)) + 1e-12
+        return float(np.linalg.norm(m_ref - m_est) / denom)
+
+    in_snr = _snr(c, x)
+    out_snr = _snr(c, y)
+    in_sisnr = _sisnr(c, x)
+    out_sisnr = _sisnr(c, y)
+    in_sc = _spec_conv(c, x)
+    out_sc = _spec_conv(c, y)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "sample_rate": int(sample_rate),
+        "samples_evaluated": int(n),
+        "input_snr_db": round(in_snr, 3),
+        "output_snr_db": round(out_snr, 3),
+        "snr_gain_db": round(out_snr - in_snr, 3),
+        "input_sisnr_db": round(in_sisnr, 3),
+        "output_sisnr_db": round(out_sisnr, 3),
+        "sisnr_gain_db": round(out_sisnr - in_sisnr, 3),
+        "input_spectral_convergence": round(in_sc, 4),
+        "output_spectral_convergence": round(out_sc, 4),
+        "spectral_improvement": round(in_sc - out_sc, 4),
+        "stoi_available": False,
+    }
+    try:
+        from pystoi import stoi  # type: ignore
+
+        in_stoi = float(stoi(c, x, sample_rate, extended=False))
+        out_stoi = float(stoi(c, y, sample_rate, extended=False))
+        out["stoi_available"] = True
+        out["input_stoi"] = round(in_stoi, 4)
+        out["output_stoi"] = round(out_stoi, 4)
+        out["stoi_gain"] = round(out_stoi - in_stoi, 4)
+    except Exception:
+        pass
+    return out
 
 
 def _spectral_speech_denoise(ch_frames: np.ndarray, sample_rate: int, strength: float) -> np.ndarray:
@@ -357,7 +497,7 @@ class StudioDspService:
         paths: StudioPaths,
         cache: StudioCacheManager,
         artifacts: ArtifactStore,
-        resources: CoreResourceAdapter,
+        resources: ResourceManager,
     ) -> None:
         self.paths = paths
         self.cache = cache
@@ -409,7 +549,7 @@ class StudioDspService:
 
         tempo_ratio = float(overrides.get("tempo_ratio", 1.0))
         cache_key = build_cache_key(
-            "dsp_v1",
+            "dsp_v2",
             str(src_path),
             src_stat.st_size,
             src_stat.st_mtime_ns,
@@ -426,6 +566,8 @@ class StudioDspService:
         input_qc = measure_audio_qc(ch_in, sr)
         stages_applied: list[str] = []
         cache_hit = False
+        raw_denoised_pcm: np.ndarray | None = None
+        raw_denoise_qc: dict[str, Any] | None = None
 
         cached = self.cache.get("dsp_renders", cache_key)
         if cached is not None:
@@ -433,6 +575,7 @@ class StudioDspService:
             ch_out = _ensure_2d(cached_pcm)
             cache_hit = True
             stages_applied = list(cached.metadata.get("stages") or ["cache_hit"])
+            raw_denoise_qc = cached.metadata.get("raw_denoise_qc")
         else:
             # Remove any tiny DC offset strictly in float32 headroom
             ch_work = ch_in - np.mean(ch_in, axis=1, keepdims=True)
@@ -450,6 +593,8 @@ class StudioDspService:
                     else:
                         ch_work = _spectral_speech_denoise(ch_work, sr, denoise_s)
                         stages_applied.append(f"spectral_denoise({denoise_s:.2f})")
+                    raw_denoised_pcm = ch_work.copy()
+                    raw_denoise_qc = measure_audio_qc(raw_denoised_pcm, sr)
 
                 ch_work, pb_stages = _apply_pedalboard_stage(ch_work, sr, cfg)
                 stages_applied.extend(pb_stages)
@@ -473,36 +618,73 @@ class StudioDspService:
                 cache_key,
                 mem_buf.getvalue(),
                 ext=".wav",
-                metadata={"profile": prof_name, "stages": stages_applied},
+                metadata={"profile": prof_name, "stages": stages_applied, "raw_denoise_qc": raw_denoise_qc},
             )
 
         output_qc = measure_audio_qc(ch_out, sr)
         out_dir = self.paths.artifacts_dir / "dsp"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{src_path.stem}_{prof_name}_{'bypass' if bypass else 'mastered'}_{int(time.time() * 1000)}.wav"
-        sf.write(str(out_path), _to_soundfile_shape(ch_out), sr, subtype="FLOAT")
+        ts_ms = int(time.time() * 1000)
 
+        raw_denoised_path: str | None = None
+        raw_denoised_artifact_uri: str | None = None
+        raw_parent_ids = [parent_id] if parent_id else []
+        if raw_denoised_pcm is not None and prof_name != "denoise_raw":
+            raw_path = out_dir / f"{src_path.stem}_{prof_name}_denoised_raw_{ts_ms}.wav"
+            sf.write(str(raw_path), _to_soundfile_shape(raw_denoised_pcm), sr, subtype="FLOAT")
+            raw_art = self.artifacts.register_file(
+                raw_path,
+                kind="denoised_raw_audio",
+                media_type="audio/wav",
+                sample_rate=sr,
+                channels=int(raw_denoised_pcm.shape[0]),
+                duration_s=float((raw_denoise_qc or output_qc)["duration_s"]),
+                parent_ids=raw_parent_ids,
+                job_id=job_id,
+                task="denoise_raw",
+                parameters={"profile": prof_name, "denoise_strength": cfg.get("denoise_strength")},
+                processing_graph=[{"stage": s, "category": "denoising"} for s in stages_applied if "denoise" in s.lower()],
+            )
+            raw_denoised_path = str(raw_path)
+            raw_denoised_artifact_uri = str(raw_art["uri"])
+
+        out_path = out_dir / f"{src_path.stem}_{prof_name}_{'bypass' if bypass else ('denoised_raw' if prof_name == 'denoise_raw' else 'mastered')}_{ts_ms}.wav"
+        sf.write(str(out_path), _to_soundfile_shape(ch_out), sr, subtype="FLOAT")
+        if prof_name == "denoise_raw" and not bypass:
+            raw_denoised_path = str(out_path)
+            if raw_denoise_qc is None:
+                raw_denoise_qc = output_qc
+
+        processing_graph = [{"stage": s, "category": _stage_category(s)} for s in stages_applied]
+        stage_categories = classify_dsp_stages(stages_applied)
         art = self.artifacts.register_file(
             out_path,
-            kind="enhanced_audio",
+            kind="denoised_raw_audio" if (prof_name == "denoise_raw" and not bypass) else "enhanced_audio",
             media_type="audio/wav",
             sample_rate=sr,
             channels=int(ch_out.shape[0]),
             duration_s=float(output_qc["duration_s"]),
-            parent_ids=[parent_id] if parent_id else [],
+            parent_ids=raw_parent_ids,
             job_id=job_id,
             task="enhance",
             parameters={"profile": prof_name, "bypass": bypass, **overrides},
-            processing_graph=[{"stage": s} for s in stages_applied],
+            processing_graph=processing_graph,
         )
+        if prof_name == "denoise_raw" and not bypass:
+            raw_denoised_artifact_uri = str(art["uri"])
         return {
             "ok": True,
             "profile": prof_name,
             "bypass": bypass,
             "cache_hit": cache_hit,
             "stages_applied": stages_applied,
+            "stage_categories": stage_categories,
+            "processing_graph": processing_graph,
             "input_qc": input_qc,
+            "raw_denoise_qc": raw_denoise_qc,
             "output_qc": output_qc,
+            "raw_denoised_path": raw_denoised_path,
+            "raw_denoised_artifact_uri": raw_denoised_artifact_uri,
             "output_path": str(out_path),
             "artifact_uris": [art["uri"]],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),

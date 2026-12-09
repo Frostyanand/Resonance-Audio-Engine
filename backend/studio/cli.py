@@ -13,7 +13,13 @@ import httpx
 
 from .artifacts import ArtifactStore
 from .asr import AudioTranscriber
-from .audio_devices import enumerate_audio_devices, loopback_validation, playback_diagnostic, record_mic_diagnostic
+from .audio_devices import (
+    acoustic_mic_validation,
+    enumerate_audio_devices,
+    loopback_validation,
+    playback_diagnostic,
+    record_mic_diagnostic,
+)
 from .benchmark import run_asr_indian_english_benchmark
 from .cache import StudioCacheManager
 from .db import StudioDatabase
@@ -25,7 +31,8 @@ from .jobs import StudioJobManager
 from .model_registry import ModelRegistry
 from .music import MusicAndSfxService
 from .paths import get_core_url, get_studio_host, get_studio_port, resolve_studio_paths
-from .resource_adapter import CoreResourceAdapter
+from .master_brain import BrainInvokeRequestV1, export_brain_contract, invoke_brain_capability
+from .resource_adapter import CoreResourceAdapter, create_resource_manager
 from .tts import SpeechSynthesizer, benchmark_tts_engines
 from .voice_profiles import VoiceProfileRegistry
 from .worker_supervisor import WorkerSupervisor
@@ -469,6 +476,24 @@ def build_parser() -> argparse.ArgumentParser:
     pm_un = models_sub.add_parser("unload")
     pm_un.add_argument("model_id")
     pm_un.add_argument("--json", action="store_true", dest="json_flag")
+    pm_sw = models_sub.add_parser("swap")
+    pm_sw.add_argument("capability")
+    pm_sw.add_argument("model_id")
+    pm_sw.add_argument("--device", default="auto")
+    pm_sw.add_argument("--no-load", action="store_true")
+    pm_sw.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_caps = sub.add_parser("capabilities", help="Inspect abstract capabilities and active model bindings")
+    p_caps.add_argument("--resolve", default="")
+    p_caps.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_prof = sub.add_parser("profiles", help="Inspect or switch model configuration profiles")
+    prof_sub = p_prof.add_subparsers(dest="prof_cmd", required=True)
+    pp_ls = prof_sub.add_parser("list")
+    pp_ls.add_argument("--json", action="store_true", dest="json_flag")
+    pp_sel = prof_sub.add_parser("select")
+    pp_sel.add_argument("profile")
+    pp_sel.add_argument("--json", action="store_true", dest="json_flag")
 
     p_cache = sub.add_parser("cache", help="Inspect or clear Audio Studio LRU caches")
     cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
@@ -566,6 +591,53 @@ def build_parser() -> argparse.ArgumentParser:
     pdw = dev_sub.add_parser("loopback-test")
     pdw.add_argument("--wav", required=True)
     pdw.add_argument("--json", action="store_true", dest="json_flag")
+    pda = dev_sub.add_parser("acoustic-test")
+    pda.add_argument("--wav", required=True)
+    pda.add_argument("--expected-text", default="")
+    pda.add_argument("--mic-device-index", type=int, default=None)
+    pda.add_argument("--output-device-index", type=int, default=None)
+    pda.add_argument("--amplitude-scale", type=float, default=0.22)
+    pda.add_argument("--asr-model", default="auto")
+    pda.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_pipe = sub.add_parser("pipelines", help="List, plan, and run first-class DAG audio pipelines")
+    pipe_sub = p_pipe.add_subparsers(dest="pipe_cmd", required=True)
+    ppl = pipe_sub.add_parser("list")
+    ppl.add_argument("--templates-only", action="store_true")
+    ppl.add_argument("--json", action="store_true", dest="json_flag")
+    ppp = pipe_sub.add_parser("plan")
+    ppp.add_argument("--id", required=True)
+    ppp.add_argument("--json", action="store_true", dest="json_flag")
+    ppr = pipe_sub.add_parser("run")
+    ppr.add_argument("--id", required=True)
+    ppr.add_argument("--input-json", default="{}")
+    ppr.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_brain = sub.add_parser("brain", help="Master Brain decoupled capability contract CLI")
+    br_sub = p_brain.add_subparsers(dest="brain_cmd", required=True)
+    pbc = br_sub.add_parser("contract")
+    pbc.add_argument("--json", action="store_true", dest="json_flag")
+    pbi = br_sub.add_parser("invoke")
+    pbi.add_argument("--capability", required=True)
+    pbi.add_argument("--input-json", default="{}")
+    pbi.add_argument("--parameters-json", default="{}")
+    pbi.add_argument("--model-id", default="")
+    pbi.add_argument("--device", default="auto")
+    pbi.add_argument("--execution-mode", default="sync")
+    pbi.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_nodes = sub.add_parser("nodes", help="Distributed worker node registry commands")
+    n_sub = p_nodes.add_subparsers(dest="nodes_cmd", required=True)
+    pnl = n_sub.add_parser("list")
+    pnl.add_argument("--json", action="store_true", dest="json_flag")
+    pnr = n_sub.add_parser("register")
+    pnr.add_argument("--id", required=True)
+    pnr.add_argument("--url", required=True)
+    pnr.add_argument("--caps", default="asr,tts,speech_enhancement")
+    pnr.add_argument("--json", action="store_true", dest="json_flag")
+    pnv = n_sub.add_parser("revoke")
+    pnv.add_argument("--id", required=True)
+    pnv.add_argument("--json", action="store_true", dest="json_flag")
 
     return parser
 
@@ -590,11 +662,59 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_models_install(args.model_id, args.source, as_json)
         if args.models_cmd == "unload":
             return _cmd_models_unload(args.model_id, as_json)
+        if args.models_cmd == "swap":
+            paths = resolve_studio_paths(ensure_dirs=True)
+            db = StudioDatabase(paths.db_path)
+            reg = ModelRegistry(db, paths)
+            res_core = create_resource_manager(core_url=get_core_url())
+            workers = WorkerSupervisor(reg, res_core, paths) if not args.no_load else None
+            try:
+                out = reg.swap_capability_model(
+                    args.capability,
+                    args.model_id,
+                    worker_supervisor=workers,
+                    device=args.device,
+                    test_load=not bool(args.no_load),
+                )
+                _print_result(out, as_json=as_json)
+                return 0
+            except Exception as exc:
+                _print_result({"ok": False, "error": str(exc)}, as_json=as_json)
+                return 1
+            finally:
+                if workers is not None:
+                    workers.shutdown_all()
         _print_result(
             {"ok": False, "error_code": "not_implemented_in_phase", "command": f"models {args.models_cmd}"},
             as_json=as_json,
         )
         return 2
+    if args.command == "capabilities":
+        paths = resolve_studio_paths(ensure_dirs=True)
+        reg = ModelRegistry(StudioDatabase(paths.db_path), paths)
+        if args.resolve:
+            _print_result(reg.resolve_capability(args.resolve), as_json=as_json)
+        else:
+            from .capabilities import SUPPORTED_CAPABILITIES, probe_available_runtime_backends
+
+            _print_result(
+                {
+                    "ok": True,
+                    "capabilities": list(SUPPORTED_CAPABILITIES),
+                    "runtime_backends": probe_available_runtime_backends(),
+                    "active_selections": reg.get_active_selections(),
+                },
+                as_json=as_json,
+            )
+        return 0
+    if args.command == "profiles":
+        paths = resolve_studio_paths(ensure_dirs=True)
+        reg = ModelRegistry(StudioDatabase(paths.db_path), paths)
+        if args.prof_cmd == "select":
+            _print_result(reg.set_configuration_profile(args.profile), as_json=as_json)
+        else:
+            _print_result(reg.get_configuration_profile(), as_json=as_json)
+        return 0
     if args.command == "cache":
         if args.cache_cmd == "stats":
             return _cmd_cache_stats(as_json)
@@ -647,6 +767,30 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.dev_cmd == "playback-test":
                 res = playback_diagnostic(device_index=args.device_index, duration_s=float(args.duration))
+            elif args.dev_cmd == "acoustic-test":
+                paths = resolve_studio_paths(ensure_dirs=True)
+                silero = paths.models_dir / "studio_silero-vad-v5" / "silero_vad_v5.onnx"
+                db = StudioDatabase(paths.db_path)
+                reg = ModelRegistry(db, paths)
+                cache = StudioCacheManager(db, paths)
+                res_mgr = create_resource_manager(core_url=get_core_url())
+                workers = WorkerSupervisor(reg, res_mgr, paths)
+                art = ArtifactStore(db, paths)
+                asr_svc = AudioTranscriber(paths, reg, cache, workers, art)
+                try:
+                    res = acoustic_mic_validation(
+                        Path(args.wav),
+                        expected_text=args.expected_text,
+                        mic_device_index=args.mic_device_index,
+                        output_device_index=args.output_device_index,
+                        amplitude_scale=float(args.amplitude_scale),
+                        silero_onnx_path=silero if silero.is_file() else None,
+                        asr_service=asr_svc,
+                        asr_model_id=args.asr_model,
+                    )
+                finally:
+                    workers.shutdown_all()
+                    res_mgr.release_all_local(unload=False)
             else:
                 res = loopback_validation(Path(args.wav))
             _print_result(res, as_json=as_json)
@@ -654,6 +798,95 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             _print_result({"ok": False, "error": str(exc)}, as_json=as_json)
             return 1
+    if args.command == "pipelines":
+        from .pipeline_engine import PipelineEngine
+
+        paths = resolve_studio_paths(ensure_dirs=True)
+        db = StudioDatabase(paths.db_path)
+        reg = ModelRegistry(db, paths)
+        cache = StudioCacheManager(db, paths)
+        res_core = create_resource_manager(core_url=get_core_url())
+        workers = WorkerSupervisor(reg, res_core, paths)
+        art = ArtifactStore(db, paths)
+        asr_s = AudioTranscriber(paths, reg, cache, workers, art)
+        voices = VoiceProfileRegistry(db, paths, cache, art)
+        tts_s = SpeechSynthesizer(paths, reg, cache, workers, art, voices)
+        dsp_s = StudioDspService(paths, cache, art, res_core)
+        eng = PipelineEngine(db, reg, asr_service=asr_s, tts_service=tts_s, dsp_service=dsp_s)
+        try:
+            if args.pipe_cmd == "list":
+                items = eng.list_pipelines(templates_only=bool(args.templates_only))
+                _print_result({"ok": True, "count": len(items), "pipelines": items}, as_json=as_json)
+                return 0
+            if args.pipe_cmd == "plan":
+                pl = eng.plan_pipeline(args.id)
+                _print_result({"ok": True, "plan": pl.to_dict()}, as_json=as_json)
+                return 0
+            in_dict = json.loads(args.input_json or "{}")
+            out_run = eng.execute_pipeline(args.id, inputs=in_dict)
+            _print_result(out_run, as_json=as_json)
+            return 0 if out_run["status"] == "COMPLETED" else 1
+        except Exception as exc:
+            _print_result({"ok": False, "error": str(exc)}, as_json=as_json)
+            return 1
+        finally:
+            workers.shutdown_all()
+            res_core.release_all_local(unload=False)
+    if args.command == "brain":
+        from .api_v1 import StudioRuntime
+
+        rt = StudioRuntime(resolve_studio_paths(ensure_dirs=True))
+        try:
+            if args.brain_cmd == "contract":
+                _print_result(export_brain_contract(rt), as_json=as_json)
+                return 0
+            req = BrainInvokeRequestV1(
+                capability=args.capability,
+                input_data=json.loads(args.input_json or "{}"),
+                parameters=json.loads(args.parameters_json or "{}"),
+                model_id=args.model_id,
+                device=args.device,
+                execution_mode=args.execution_mode,
+            )
+            _print_result(invoke_brain_capability(rt, req).to_dict(), as_json=as_json)
+            return 0
+        except Exception as exc:
+            _print_result({"ok": False, "error": str(exc)}, as_json=as_json)
+            return 1
+        finally:
+            rt.workers.shutdown_all()
+            rt.resources.release_all_local(unload=False)
+    if args.command == "nodes":
+        from .api_v1 import StudioRuntime
+        from .distributed import local_node_advertisement
+
+        rt = StudioRuntime(resolve_studio_paths(ensure_dirs=True))
+        try:
+            if args.nodes_cmd == "list":
+                _print_result(
+                    {
+                        "ok": True,
+                        "nodes": rt.node_registry.list_nodes(),
+                        "local_node": local_node_advertisement(rt.paths, rt.registry),
+                    },
+                    as_json=as_json,
+                )
+                return 0
+            if args.nodes_cmd == "register":
+                adv = rt.node_registry.register(
+                    {
+                        "node_id": args.id,
+                        "endpoint_url": args.url,
+                        "supported_capabilities": [c.strip() for c in str(args.caps).split(",") if c.strip()],
+                    }
+                )
+                _print_result({"ok": True, "node": adv.to_dict()}, as_json=as_json)
+                return 0
+            _print_result(rt.node_registry.revoke(args.id), as_json=as_json)
+            return 0
+        finally:
+            rt.workers.shutdown_all()
+            rt.resources.release_all_local(unload=False)
 
     _print_result(
         {"ok": False, "error_code": "not_implemented_in_phase", "command": args.command},

@@ -32,7 +32,7 @@ from dump_api_routes import SNAPSHOT  # noqa: E402
 
 #: Floor for the route census below; the live surface is 430 lines. Kept within
 #: 10% of reality by `test_the_route_floor_never_drifts_far_below_the_surface`.
-_ROUTE_FLOOR = 400
+_ROUTE_FLOOR = 490
 
 
 @pytest.fixture(scope="module")

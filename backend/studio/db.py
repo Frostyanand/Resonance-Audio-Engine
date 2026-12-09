@@ -194,6 +194,42 @@ CREATE TABLE IF NOT EXISTS studio_telephony_calls (
 );
 
 CREATE INDEX IF NOT EXISTS idx_studio_telephony_state ON studio_telephony_calls(state);
+
+CREATE TABLE IF NOT EXISTS studio_preferences (
+    pref_key TEXT PRIMARY KEY,
+    pref_value_json TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS studio_pipelines (
+    pipeline_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '1.0.0',
+    is_template INTEGER NOT NULL DEFAULT 0,
+    spec_json TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS studio_pipeline_runs (
+    run_id TEXT PRIMARY KEY,
+    pipeline_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_stage TEXT NOT NULL DEFAULT '',
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    inputs_json TEXT NOT NULL DEFAULT '{}',
+    stage_states_json TEXT NOT NULL DEFAULT '{}',
+    outputs_json TEXT NOT NULL DEFAULT '{}',
+    logs_json TEXT NOT NULL DEFAULT '[]',
+    error_code TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    finished_utc TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_pipeline_runs_status ON studio_pipeline_runs(status);
 """
 
 

@@ -15,7 +15,7 @@ from typing import Any, Callable, Generator
 from .artifacts import utc_now_iso
 from .db import StudioDatabase
 from .errors import StudioError
-from .resource_adapter import CoreResourceAdapter, LeaseRequest, ResourceLease
+from .resource_adapter import LeaseRequest, ResourceLease, ResourceManager
 
 TERMINAL_STATES: frozenset[str] = frozenset(
     {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "RESOURCE_DENIED"}
@@ -71,7 +71,7 @@ class JobContext:
     parameters: dict[str, Any]
     cancel_event: threading.Event
     _manager: StudioJobManager
-    resources: CoreResourceAdapter | None = None
+    resources: ResourceManager | None = None
 
     def is_cancelled(self) -> bool:
         """Return True if cancellation has been requested."""
@@ -212,7 +212,7 @@ class StudioJobManager:
         db: StudioDatabase,
         *,
         max_workers: int = 2,
-        resources: CoreResourceAdapter | None = None,
+        resources: ResourceManager | None = None,
     ) -> None:
         self.db = db
         self.resources = resources

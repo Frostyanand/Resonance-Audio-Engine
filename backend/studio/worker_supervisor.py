@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import socket
 import subprocess
@@ -15,10 +16,12 @@ from typing import Any
 
 import httpx
 
+from .capabilities import probe_available_runtime_backends, select_execution_backend
 from .errors import StudioError
+from .hardware import probe_hardware
 from .model_registry import ModelRegistry
 from .paths import StudioPaths, resolve_studio_paths
-from .resource_adapter import CoreResourceAdapter, LeaseRequest, ResourceLease
+from .resource_adapter import LeaseRequest, ResourceLease, ResourceManager
 
 
 def _free_loopback_port() -> int:
@@ -50,7 +53,7 @@ class WorkerSupervisor:
     def __init__(
         self,
         registry: ModelRegistry,
-        resources: CoreResourceAdapter,
+        resources: ResourceManager,
         paths: StudioPaths | None = None,
         *,
         default_idle_ttl_sec: float = 180.0,
@@ -270,7 +273,22 @@ class WorkerSupervisor:
 
         target_device = device
         if target_device == "auto":
-            target_device = "cuda" if manifest.vram_est_mb > 0 else "cpu"
+            try:
+                hw = probe_hardware(self.paths)
+                bsel = select_execution_backend(
+                    manifest.to_contract().execution_combinations,
+                    preferred_device="auto",
+                    available_vram_mb=hw.free_vram_mb if hw.nvidia_gpu_found else 0,
+                    min_vram_mb=manifest.vram_est_mb,
+                    runtime_backends=probe_available_runtime_backends(),
+                )
+                target_device = (
+                    bsel.selected_device
+                    if bsel.selected_device not in {"none", ""}
+                    else ("cuda" if manifest.vram_est_mb > 0 else "cpu")
+                )
+            except Exception:
+                target_device = "cuda" if manifest.vram_est_mb > 0 else "cpu"
 
         worker_id = f"wrk_{uuid.uuid4().hex[:10]}"
         port = _free_loopback_port()
@@ -634,11 +652,12 @@ class WorkerSupervisor:
             "pid": handle.pid,
         }
 
-    def shutdown_all(self) -> None:
-        """Stop reaper thread and cleanly shut down all active workers + Core leases."""
-        self._stop_reaper.set()
-        if self._reaper_thread.is_alive():
-            self._reaper_thread.join(timeout=2.0)
+    def shutdown_all(self, *, stop_reaper: bool = True) -> None:
+        """Stop reaper thread (optional) and cleanly shut down all active workers + Core leases."""
+        if stop_reaper:
+            self._stop_reaper.set()
+            if self._reaper_thread.is_alive():
+                self._reaper_thread.join(timeout=2.0)
         with self._lock:
             ids = list(self._workers.keys())
         for mid in ids:
@@ -646,3 +665,4 @@ class WorkerSupervisor:
                 self.unload_model(mid)
             except Exception:
                 continue
+        gc.collect()

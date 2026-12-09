@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import base64
+import json
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import yaml
-from fastapi import APIRouter, File, Header, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, File, Header, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -18,6 +20,7 @@ from core.version import APP_VERSION
 from .artifacts import ArtifactStore
 from .asr import AudioTranscriber
 from .audio_devices import (
+    acoustic_mic_validation,
     enumerate_audio_devices,
     loopback_validation,
     playback_diagnostic,
@@ -25,18 +28,33 @@ from .audio_devices import (
 )
 from .benchmark import run_asr_indian_english_benchmark
 from .cache import StudioCacheManager
+from .capabilities import (
+    CONFIGURATION_PROFILES,
+    SUPPORTED_BACKENDS,
+    SUPPORTED_CAPABILITIES,
+    probe_available_runtime_backends,
+)
 from .db import StudioDatabase
 from .diarization import MeetingDiarizationService
+from .distributed import (
+    DistributedCoordinator,
+    NodeRegistry,
+    RemoteStageRequestV1,
+    RemoteStageResultV1,
+    local_node_advertisement,
+)
 from .dsp import StudioDspService, measure_audio_qc
 from .dubbing import DubbingAndLongformService
 from .errors import StudioError
 from .hardware import probe_hardware
 from .jobs import JobContext, StudioJobManager
+from .master_brain import BrainInvokeRequestV1, export_brain_contract, invoke_brain_capability
 from .model_registry import ModelManifest, ModelRegistry
 from .music import MusicAndSfxService
 from .paths import StudioPaths, get_core_url, resolve_studio_paths
+from .pipeline_engine import STAGE_CONTRACTS, PipelineEngine
 from .realtime_voice import RealtimeConversationManager
-from .resource_adapter import CoreResourceAdapter
+from .resource_adapter import CoreResourceAdapter, create_resource_manager
 from .telephony import TelephonyService
 from .tts import SpeechSynthesizer, benchmark_tts_engines
 from .voice_profiles import VoiceProfileRegistry
@@ -54,7 +72,7 @@ class StudioRuntime:
         self.artifacts = ArtifactStore(self.db, self.paths)
         self.cache = StudioCacheManager(self.db, self.paths)
         self.registry = ModelRegistry(self.db, self.paths)
-        self.resources = CoreResourceAdapter(core_url=get_core_url())
+        self.resources = create_resource_manager(core_url=get_core_url())
         self.workers = WorkerSupervisor(self.registry, self.resources, self.paths)
         self.asr = AudioTranscriber(self.paths, self.registry, self.cache, self.workers, self.artifacts)
         self.voices = VoiceProfileRegistry(self.db, self.paths, self.cache, self.artifacts)
@@ -92,7 +110,75 @@ class StudioRuntime:
         self.jobs.register_handler("sfx_generate", self._handle_sfx_job)
         self.jobs.register_handler("dub", self._handle_dub_job)
         self.jobs.register_handler("longform", self._handle_longform_job)
+        self.node_registry = NodeRegistry()
+        self.distributed = DistributedCoordinator(
+            self.paths,
+            self.node_registry,
+            local_stage_executor=self._execute_remote_stage_as_worker,
+        )
+        self.pipelines = PipelineEngine(
+            self.db,
+            self.registry,
+            asr_service=self.asr,
+            tts_service=self.tts,
+            dsp_service=self.dsp,
+            diarization_service=self.diarization,
+            music_service=self.music,
+            dubbing_service=self.dubbing,
+            remote_executor=self.distributed.dispatch_planned_stage,
+        )
+        self.jobs.register_handler("pipeline", self._handle_pipeline_job)
         self.ready = True
+
+    def _execute_remote_stage_as_worker(self, req: RemoteStageRequestV1) -> RemoteStageResultV1:
+        """Execute an incoming signed remote stage payload locally as a worker node."""
+        t0 = time.monotonic()
+        try:
+            b_res = invoke_brain_capability(
+                self,
+                BrainInvokeRequestV1(
+                    capability=req.capability,
+                    input_data=req.input_refs,
+                    parameters=req.parameters,
+                    model_id=req.model_id,
+                    execution_mode="sync",
+                    correlation_id=req.request_id,
+                ),
+            )
+            return RemoteStageResultV1(
+                request_id=req.request_id,
+                job_id=req.job_id,
+                stage_id=req.stage_id,
+                node_id=local_node_advertisement(self.paths, self.registry)["node_id"],
+                status="completed",
+                output_refs=b_res.result,
+                metadata={"selected_model": b_res.selected_model},
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        except Exception as exc:
+            return RemoteStageResultV1(
+                request_id=req.request_id,
+                job_id=req.job_id,
+                stage_id=req.stage_id,
+                node_id=local_node_advertisement(self.paths, self.registry)["node_id"],
+                status="failed",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                error_message=str(exc),
+                retryable=True,
+            )
+
+    def _handle_pipeline_job(self, ctx: JobContext) -> dict[str, Any]:
+        in_data = ctx.input_data
+        params = ctx.parameters
+        ctx.transition("RUNNING", stage="pipeline", progress=0.2, message="Running DAG pipeline")
+        spec_or_id = params.get("pipeline_spec") or str(params.get("pipeline_id") or "")
+        return self.pipelines.execute_pipeline(
+            spec_or_id,
+            inputs=dict(in_data or {}),
+            model_overrides=dict(params.get("model_overrides") or {}),
+            device_overrides=dict(params.get("device_overrides") or {}),
+            node_overrides=dict(params.get("node_overrides") or {}),
+        )
 
     def _handle_dub_job(self, ctx: JobContext) -> dict[str, Any]:
         in_data = ctx.input_data
@@ -303,12 +389,37 @@ def get_studio_runtime() -> StudioRuntime:
 
 def reset_studio_runtime() -> None:
     """Reset singleton runtime (used by tests switching temp data directories)."""
+    import gc
+    import sys
+
+    from .dsp import clear_gtcrn_cache
+
     rt = get_studio_runtime()
     rt.conversations.stop_all()
     rt.workers.shutdown_all()
     rt.jobs.shutdown_pool(wait=True)
     rt.resources.release_all_local(unload=False)
+    try:
+        vad_inst = getattr(rt.diarization, "_vad", None)
+        if vad_inst is not None:
+            vad_inst.clear_cache()
+    except Exception:
+        pass
+    try:
+        if hasattr(rt.diarization, "_wespeaker_cache"):
+            rt.diarization._wespeaker_cache.clear()
+    except Exception:
+        pass
+    clear_gtcrn_cache()
     get_studio_runtime.cache_clear()
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 class JobCreateRequest(BaseModel):
@@ -634,6 +745,11 @@ async def v1_capabilities() -> dict[str, Any]:
         "tier": hw.tier,
         "tier_policy": hw.tier_policy,
         "supported_tasks": sorted(rt.jobs._handlers.keys()),
+        "capabilities": list(SUPPORTED_CAPABILITIES),
+        "supported_backends": list(SUPPORTED_BACKENDS),
+        "runtime_backends": probe_available_runtime_backends(),
+        "active_selections": rt.registry.get_active_selections(),
+        "configuration_profile": rt.registry.get_configuration_profile()["profile"],
         "limits": {
             "max_upload_bytes": 512 * 1024 * 1024,
             "usable_ram_budget_mb": hw.usable_ram_budget_mb,
@@ -653,27 +769,107 @@ async def v1_models(
 
 
 @router.get("/models/recommend")
-async def v1_models_recommend() -> dict[str, Any]:
-    """Recommend best models per role for the measured host hardware tier."""
+async def v1_models_recommend(priority: str = Query(default="balanced")) -> dict[str, Any]:
+    """Recommend best explainable models per role for the measured host hardware tier."""
     rt = get_studio_runtime()
-    return rt.registry.recommend_models(probe_hardware(rt.paths))
+    return rt.registry.recommend_models(probe_hardware(rt.paths), priority=priority)
 
 
 @router.post("/models/register")
 async def v1_models_register(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Register or update a custom declarative model manifest."""
+    """Validate and register or update a custom declarative `ModelAdapterContractV1` manifest."""
     rt = get_studio_runtime()
-    try:
-        m = ModelManifest.from_dict(manifest)
-    except Exception as exc:
+    return rt.registry.register_custom_manifest_payload(manifest)
+
+
+@router.get("/models/{model_id:path}/contract")
+async def v1_model_contract(model_id: str) -> dict[str, Any]:
+    """Return the versioned `ModelAdapterContractV1` declaration for a registered model."""
+    rt = get_studio_runtime()
+    m = rt.registry.get_manifest(model_id)
+    info = rt.registry.get_model(model_id)
+    if m is None or info is None:
         raise StudioError(
-            f"Invalid model manifest: {exc}",
-            error_code="invalid_manifest",
+            f"Unknown model_id '{model_id}'",
+            error_code="model_not_found",
             stage="model_registry",
             retryable=False,
-            status_code=400,
-        ) from exc
-    return {"ok": True, "model": rt.registry.register_manifest(m)}
+            status_code=404,
+        )
+    return {
+        "ok": True,
+        "model_id": model_id,
+        "state": info["state"],
+        "contract": m.to_contract().to_dict(),
+    }
+
+
+class CapabilitySwapRequest(BaseModel):
+    """Typed request payload for atomic capability model swapping."""
+
+    model_id: str = Field(..., min_length=1, max_length=256)
+    device: str = Field(default="auto", max_length=32)
+    backend: str = Field(default="", max_length=32)
+    precision: str = Field(default="", max_length=32)
+    test_load: bool = True
+
+
+class ProfileSelectRequest(BaseModel):
+    """Typed request payload for switching configuration profile."""
+
+    profile: str = Field(..., min_length=1, max_length=64)
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/capabilities/{capability}/resolve")
+async def v1_capability_resolve(
+    capability: str,
+    model_id: str = Query(default=""),
+    device: str = Query(default="auto"),
+    backend: str = Query(default=""),
+    precision: str = Query(default=""),
+) -> dict[str, Any]:
+    """Resolve optimal installed model & validated execution backend for `capability`."""
+    rt = get_studio_runtime()
+    return rt.registry.resolve_capability(
+        capability,
+        preferred_model_id=model_id,
+        preferred_device=device,
+        preferred_backend=backend,
+        preferred_precision=precision,
+    )
+
+
+@router.post("/capabilities/{capability}/swap")
+async def v1_capability_swap(capability: str, req: CapabilitySwapRequest) -> dict[str, Any]:
+    """Atomically switch active model for `capability` with rollback on load failure."""
+    rt = get_studio_runtime()
+    return rt.registry.swap_capability_model(
+        capability,
+        req.model_id,
+        worker_supervisor=rt.workers,
+        device=req.device,
+        backend=req.backend,
+        precision=req.precision,
+        test_load=req.test_load,
+    )
+
+
+@router.get("/profiles")
+async def v1_profiles_list() -> dict[str, Any]:
+    """List built-in configuration profiles and active capability bindings."""
+    rt = get_studio_runtime()
+    return {
+        **rt.registry.get_configuration_profile(),
+        "profiles": CONFIGURATION_PROFILES,
+    }
+
+
+@router.post("/profiles/select")
+async def v1_profiles_select(req: ProfileSelectRequest) -> dict[str, Any]:
+    """Activate a configuration profile (`Low Resource`, `Balanced`, `High Quality`, etc.)."""
+    rt = get_studio_runtime()
+    return rt.registry.set_configuration_profile(req.profile, overrides=req.overrides)
 
 
 @router.post("/models/{model_id:path}/install")
@@ -883,11 +1079,25 @@ async def v1_job_cancel(job_id: str) -> dict[str, Any]:
 
 @router.get("/resources/leases")
 async def v1_resource_leases() -> dict[str, Any]:
-    """Return live Core runtime leases and hardware budget view."""
+    """Return live Core or standalone runtime leases and hardware budget view."""
     rt = get_studio_runtime()
+    core_online = rt.resources.is_core_online()
     hw = rt.resources.get_hardware()
     leases = rt.resources.list_leases()
-    return {"ok": True, "core_url": rt.resources.core_url, "leases": leases, "hardware": hw}
+    return {
+        "ok": True,
+        "standalone_mode": not core_online,
+        "mode": "jarvis_core" if core_online else "standalone",
+        "core_url": rt.resources.core_url,
+        "leases": leases,
+        "hardware": hw,
+    }
+
+
+@router.get("/resources/status")
+async def v1_resource_status() -> dict[str, Any]:
+    """Unified Core / Standalone resource status view."""
+    return await v1_resource_leases()
 
 
 @router.get("/resources/snapshots")
@@ -1410,3 +1620,327 @@ async def v1_devices_loopback_test(req: LoopbackTestRequest) -> dict[str, Any]:
         output_device_index=req.output_device_index,
         amplitude_scale=req.amplitude_scale,
     )
+
+
+class AcousticMicTestRequest(BaseModel):
+    """Typed request payload for physical speaker->microphone->VAD->ASR acoustic path validation."""
+
+    test_wav_path: str = Field(..., min_length=1, max_length=512)
+    expected_text: str = Field(default="", max_length=2048)
+    mic_device_index: int | None = None
+    output_device_index: int | None = None
+    amplitude_scale: float = Field(default=0.22, ge=0.02, le=0.25)
+    asr_model_id: str = Field(default="auto", max_length=128)
+
+
+@router.post("/devices/acoustic-mic-test")
+async def v1_devices_acoustic_mic_test(req: AcousticMicTestRequest) -> dict[str, Any]:
+    """Validate physical speaker -> physical microphone -> Silero VAD -> ASR acoustic path."""
+    p = Path(req.test_wav_path)
+    if not p.is_file():
+        raise StudioError(
+            f"Test WAV not found: {p}",
+            error_code="audio_not_found",
+            stage="acoustic_mic_validation",
+            retryable=False,
+            status_code=404,
+        )
+    rt = get_studio_runtime()
+    silero = rt.paths.models_dir / "studio_silero-vad-v5" / "silero_vad_v5.onnx"
+    return acoustic_mic_validation(
+        p,
+        expected_text=req.expected_text,
+        mic_device_index=req.mic_device_index,
+        output_device_index=req.output_device_index,
+        amplitude_scale=req.amplitude_scale,
+        silero_onnx_path=silero if silero.is_file() else None,
+        asr_service=rt.asr,
+        asr_model_id=req.asr_model_id,
+    )
+
+
+class PipelinePlanRequest(BaseModel):
+    """Typed request payload for inspecting a DAG ExecutionPlan before execution."""
+
+    pipeline_id: str = Field(default="")
+    pipeline_spec: dict[str, Any] | None = None
+    model_overrides: dict[str, str] = Field(default_factory=dict)
+    device_overrides: dict[str, str] = Field(default_factory=dict)
+    node_overrides: dict[str, str] = Field(default_factory=dict)
+    interactive: bool = False
+    streaming_required: bool = False
+
+
+class PipelineExecuteRequest(BaseModel):
+    """Typed request payload for running or resuming a DAG pipeline."""
+
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    model_overrides: dict[str, str] = Field(default_factory=dict)
+    device_overrides: dict[str, str] = Field(default_factory=dict)
+    node_overrides: dict[str, str] = Field(default_factory=dict)
+    resume_run_id: str = ""
+
+
+class PipelineImportRequest(BaseModel):
+    """Typed request payload for importing JSON/YAML pipeline specs."""
+
+    payload: str | dict[str, Any]
+
+
+@router.get("/pipelines")
+async def v1_pipelines_list(templates_only: bool = Query(default=False)) -> dict[str, Any]:
+    """List saved DAG pipelines and prebuilt templates."""
+    rt = get_studio_runtime()
+    items = rt.pipelines.list_pipelines(templates_only=templates_only)
+    return {"ok": True, "count": len(items), "pipelines": items}
+
+
+@router.post("/pipelines")
+async def v1_pipelines_save(spec: dict[str, Any]) -> dict[str, Any]:
+    """Create or update a versioned custom DAG pipeline specification."""
+    rt = get_studio_runtime()
+    saved = rt.pipelines.save_pipeline(spec)
+    return {"ok": True, "pipeline": saved}
+
+
+@router.get("/pipelines/stages/contracts")
+async def v1_pipelines_stage_contracts() -> dict[str, Any]:
+    """List supported DAG stage types and their declared I/O & capability contracts."""
+    return {"ok": True, "contracts": {k: v.to_dict() for k, v in STAGE_CONTRACTS.items()}}
+
+
+@router.post("/pipelines/import")
+async def v1_pipelines_import(req: PipelineImportRequest) -> dict[str, Any]:
+    """Import a portable JSON/YAML pipeline definition and inspect host model compatibility."""
+    rt = get_studio_runtime()
+    return rt.pipelines.import_pipeline(req.payload)
+
+
+@router.post("/pipelines/plan")
+async def v1_pipelines_plan(req: PipelinePlanRequest) -> dict[str, Any]:
+    """Generate a resource-aware ExecutionPlan without starting stage execution."""
+    rt = get_studio_runtime()
+    target: str | dict[str, Any] = req.pipeline_spec if req.pipeline_spec else req.pipeline_id
+    if not target:
+        raise StudioError("Provide pipeline_id or pipeline_spec", error_code="missing_pipeline", stage="pipeline", status_code=400)
+    plan = rt.pipelines.plan_pipeline(
+        target,
+        model_overrides=req.model_overrides,
+        device_overrides=req.device_overrides,
+        node_overrides=req.node_overrides,
+        interactive=req.interactive,
+        streaming_required=req.streaming_required,
+    )
+    return {"ok": True, "plan": plan.to_dict()}
+
+
+@router.get("/pipelines/runs")
+async def v1_pipeline_runs_list(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
+    """List recent DAG pipeline execution runs and checkpoints."""
+    rt = get_studio_runtime()
+    runs = rt.pipelines.list_runs(limit=limit)
+    return {"ok": True, "count": len(runs), "runs": runs}
+
+
+@router.get("/pipelines/runs/{run_id}")
+async def v1_pipeline_run_get(run_id: str) -> dict[str, Any]:
+    """Inspect a DAG pipeline execution run, stage states, checkpoints & logs."""
+    rt = get_studio_runtime()
+    return rt.pipelines.get_run(run_id)
+
+
+@router.post("/pipelines/runs/{run_id}/resume")
+async def v1_pipeline_run_resume(run_id: str, req: PipelineExecuteRequest | None = None) -> dict[str, Any]:
+    """Resume a partially completed or failed pipeline run without re-running completed stages."""
+    rt = get_studio_runtime()
+    run = rt.pipelines.get_run(run_id)
+    body = req or PipelineExecuteRequest()
+    return rt.pipelines.execute_pipeline(
+        run["pipeline_id"],
+        inputs=body.inputs or None,
+        model_overrides=body.model_overrides,
+        device_overrides=body.device_overrides,
+        node_overrides=body.node_overrides,
+        resume_run_id=run_id,
+    )
+
+
+@router.post("/pipelines/runs/{run_id}/cancel")
+async def v1_pipeline_run_cancel(run_id: str) -> dict[str, Any]:
+    """Request immediate cancellation of a running pipeline."""
+    rt = get_studio_runtime()
+    return rt.pipelines.cancel_run(run_id)
+
+
+@router.get("/pipelines/{pipeline_id}")
+async def v1_pipeline_get(pipeline_id: str) -> dict[str, Any]:
+    """Get a single pipeline specification by ID."""
+    rt = get_studio_runtime()
+    return {"ok": True, "pipeline": rt.pipelines.get_pipeline(pipeline_id)}
+
+
+@router.delete("/pipelines/{pipeline_id}")
+async def v1_pipeline_delete(pipeline_id: str) -> dict[str, Any]:
+    """Delete a custom pipeline specification (built-in templates are protected)."""
+    rt = get_studio_runtime()
+    return rt.pipelines.delete_pipeline(pipeline_id)
+
+
+@router.get("/pipelines/{pipeline_id}/export")
+async def v1_pipeline_export(pipeline_id: str, format: str = Query(default="json")) -> dict[str, Any]:
+    """Export a portable JSON or YAML pipeline definition."""
+    rt = get_studio_runtime()
+    return rt.pipelines.export_pipeline(pipeline_id, fmt=format)
+
+
+@router.post("/pipelines/{pipeline_id}/execute")
+async def v1_pipeline_execute(pipeline_id: str, req: PipelineExecuteRequest | None = None) -> dict[str, Any]:
+    """Execute a saved DAG pipeline or template with checkpointing."""
+    rt = get_studio_runtime()
+    body = req or PipelineExecuteRequest()
+    return rt.pipelines.execute_pipeline(
+        pipeline_id,
+        inputs=body.inputs,
+        model_overrides=body.model_overrides,
+        device_overrides=body.device_overrides,
+        node_overrides=body.node_overrides,
+        resume_run_id=body.resume_run_id,
+    )
+
+
+class BrainInvokeHttpRequest(BaseModel):
+    """Typed HTTP payload for external Master Brain capability invocation."""
+
+    capability: str
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    model_id: str = ""
+    device: str = "auto"
+    execution_mode: str = "sync"
+    correlation_id: str = ""
+    contract_version: str = "1.0.0"
+
+
+@router.get("/brain/contract")
+async def v1_brain_contract() -> dict[str, Any]:
+    """Export versioned Audio Studio capability contract for external Master Brain clients."""
+    rt = get_studio_runtime()
+    return export_brain_contract(rt)
+
+
+@router.post("/brain/invoke")
+async def v1_brain_invoke(req: BrainInvokeHttpRequest) -> dict[str, Any]:
+    """Invoke an Audio Studio capability via the decoupled versioned Master Brain contract."""
+    rt = get_studio_runtime()
+    res = invoke_brain_capability(
+        rt,
+        BrainInvokeRequestV1(
+            capability=req.capability,
+            input_data=req.input_data,
+            parameters=req.parameters,
+            model_id=req.model_id,
+            device=req.device,
+            execution_mode=req.execution_mode,
+            correlation_id=req.correlation_id,
+            contract_version=req.contract_version,
+        ),
+    )
+    return res.to_dict()
+
+
+@router.get("/nodes")
+async def v1_nodes_list() -> dict[str, Any]:
+    """List registered worker nodes alongside the local node capability summary."""
+    rt = get_studio_runtime()
+    remote = rt.node_registry.list_nodes(refresh_health=True)
+    return {
+        "ok": True,
+        "count": len(remote),
+        "nodes": remote,
+        "local_node": local_node_advertisement(rt.paths, rt.registry),
+    }
+
+
+@router.post("/nodes/register")
+async def v1_nodes_register(payload: dict[str, Any]) -> dict[str, Any]:
+    """Register or update a distributed worker node advertisement."""
+    rt = get_studio_runtime()
+    adv = rt.node_registry.register(payload)
+    return {"ok": True, "node": adv.to_dict()}
+
+
+@router.post("/nodes/heartbeat")
+async def v1_nodes_heartbeat(payload: dict[str, Any]) -> dict[str, Any]:
+    """Record heartbeat and dynamic capacity update from a worker node."""
+    rt = get_studio_runtime()
+    node_id = str(payload.get("node_id") or "")
+    adv = rt.node_registry.heartbeat(node_id, payload)
+    return {"ok": True, "node": adv.to_dict()}
+
+
+@router.post("/nodes/{node_id}/revoke")
+async def v1_nodes_revoke(node_id: str) -> dict[str, Any]:
+    """Revoke trust for a distributed worker node so no further work is dispatched to it."""
+    rt = get_studio_runtime()
+    return rt.node_registry.revoke(node_id)
+
+
+@router.post("/nodes/schedule")
+async def v1_nodes_schedule(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dry-run cost-aware scheduler decision across registered nodes."""
+    rt = get_studio_runtime()
+    decision = rt.distributed.scheduler.select_node(
+        stage_type=str(payload.get("stage_type") or "asr"),
+        capability=str(payload.get("capability") or ""),
+        model_id=str(payload.get("model_id") or ""),
+        required_vram_mb=int(payload.get("required_vram_mb") or 0),
+        input_bytes=int(payload.get("input_bytes") or 0),
+        preferred_node=str(payload.get("preferred_node") or ""),
+    )
+    return {"ok": True, **decision}
+
+
+@router.post("/nodes/artifacts/chunk")
+async def v1_nodes_artifact_chunk(request: Request) -> dict[str, Any]:
+    """Authenticated chunked SHA-256 artifact upload endpoint for inter-node transfers."""
+    rt = get_studio_runtime()
+    raw_body = await request.body()
+    rt.distributed.signer.verify_headers("POST", str(request.url.path), raw_body, dict(request.headers))
+    payload = json.loads(raw_body.decode("utf-8"))
+    return rt.distributed.receive_artifact_chunk(payload)
+
+
+@router.get("/nodes/artifacts/{artifact_name}")
+async def v1_nodes_artifact_download(artifact_name: str, request: Request) -> FileResponse:
+    """Authenticated download endpoint for verified remote stage output artifacts."""
+    rt = get_studio_runtime()
+    rt.distributed.signer.verify_headers("GET", str(request.url.path), b"", dict(request.headers))
+    safe_name = Path(artifact_name).name
+    target = (rt.distributed.transfer_dir / safe_name).resolve()
+    if not str(target).startswith(str(rt.distributed.transfer_dir.resolve())) or not target.is_file():
+        raise StudioError(f"Distributed artifact '{safe_name}' not found", error_code="artifact_not_found", status_code=404)
+    return FileResponse(path=str(target), filename=safe_name)
+
+
+@router.post("/remote/execute")
+async def v1_remote_execute(request: Request) -> dict[str, Any]:
+    """Authenticated worker-node stage execution endpoint enforcing HMAC + replay protection."""
+    rt = get_studio_runtime()
+    raw_body = await request.body()
+    rt.distributed.signer.verify_headers("POST", str(request.url.path), raw_body, dict(request.headers))
+    payload = json.loads(raw_body.decode("utf-8"))
+    req = RemoteStageRequestV1(
+        request_id=str(payload.get("request_id") or ""),
+        job_id=str(payload.get("job_id") or ""),
+        stage_id=str(payload.get("stage_id") or ""),
+        stage_type=str(payload.get("stage_type") or ""),
+        capability=str(payload.get("capability") or ""),
+        model_id=str(payload.get("model_id") or ""),
+        input_refs=dict(payload.get("input_refs") or {}),
+        parameters=dict(payload.get("parameters") or {}),
+        resource_constraints=dict(payload.get("resource_constraints") or {}),
+        priority=int(payload.get("priority") or 50),
+        idempotency_key=str(payload.get("idempotency_key") or ""),
+        protocol_version=str(payload.get("protocol_version") or "1.0.0"),
+    )
+    return rt.distributed.execute_stage_locally_as_worker(req)

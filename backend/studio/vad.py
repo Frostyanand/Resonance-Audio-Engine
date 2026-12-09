@@ -7,6 +7,7 @@ import io
 import math
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -194,10 +195,17 @@ class SileroVadSegmenter:
         cfg.num_threads = 1
         cfg.provider = "cpu"
         self._cfg = cfg
+        self._det_lock = threading.Lock()
+        self._cached_detector: sherpa_onnx.VoiceActivityDetector | None = None
 
     def create_detector(self, buffer_seconds: float = 60.0) -> sherpa_onnx.VoiceActivityDetector:
         """Create an independent streaming `VoiceActivityDetector` instance."""
         return sherpa_onnx.VoiceActivityDetector(self._cfg, buffer_size_in_seconds=buffer_seconds)
+
+    def clear_cache(self) -> None:
+        """Release cached C++ VoiceActivityDetector instance and its OS handles."""
+        with self._det_lock:
+            self._cached_detector = None
 
     def segment(
         self,
@@ -212,28 +220,56 @@ class SileroVadSegmenter:
             return []
 
         audio = np.asarray(samples, dtype=np.float32)
-        det = self.create_detector(buffer_seconds=max(60.0, len(audio) / TARGET_SAMPLE_RATE + 10.0))
-
-        # Feed exact 512-sample frames cleanly
-        n = len(audio)
-        pos = 0
-        while pos < n:
-            frame = audio[pos : pos + SILERO_WINDOW_SAMPLES]
-            if len(frame) < SILERO_WINDOW_SAMPLES:
-                frame = np.pad(frame, (0, SILERO_WINDOW_SAMPLES - len(frame)))
-            det.accept_waveform(frame)
-            pos += SILERO_WINDOW_SAMPLES
-        det.flush()
-
+        needed_buf = max(60.0, len(audio) / TARGET_SAMPLE_RATE + 10.0)
+        ephemeral = needed_buf > 60.0
         raw_spans: list[tuple[float, float]] = []
-        while not det.empty():
-            seg = det.front
-            start_s = max(0.0, float(seg.start) / TARGET_SAMPLE_RATE - padding_s)
-            dur_s = float(len(seg.samples)) / TARGET_SAMPLE_RATE
-            end_s = min(len(audio) / TARGET_SAMPLE_RATE, float(seg.start) / TARGET_SAMPLE_RATE + dur_s + padding_s)
-            if end_s > start_s:
-                raw_spans.append((start_s, end_s))
-            det.pop()
+        if ephemeral:
+            det = self.create_detector(buffer_seconds=needed_buf)
+            try:
+                n = len(audio)
+                pos = 0
+                while pos < n:
+                    frame = audio[pos : pos + SILERO_WINDOW_SAMPLES]
+                    if len(frame) < SILERO_WINDOW_SAMPLES:
+                        frame = np.pad(frame, (0, SILERO_WINDOW_SAMPLES - len(frame)))
+                    det.accept_waveform(frame)
+                    pos += SILERO_WINDOW_SAMPLES
+                det.flush()
+                while not det.empty():
+                    seg = det.front
+                    start_s = max(0.0, float(seg.start) / float(TARGET_SAMPLE_RATE) - padding_s)
+                    dur_s = float(len(seg.samples)) / float(TARGET_SAMPLE_RATE)
+                    end_s = min(len(audio) / float(TARGET_SAMPLE_RATE), float(seg.start) / float(TARGET_SAMPLE_RATE) + dur_s + padding_s)
+                    det.pop()
+                    if end_s > start_s:
+                        raw_spans.append((start_s, end_s))
+            finally:
+                del det
+        else:
+            with self._det_lock:
+                if self._cached_detector is None:
+                    self._cached_detector = self.create_detector(buffer_seconds=60.0)
+                else:
+                    self._cached_detector.reset()
+                det = self._cached_detector
+                n = len(audio)
+                pos = 0
+                while pos < n:
+                    frame = audio[pos : pos + SILERO_WINDOW_SAMPLES]
+                    if len(frame) < SILERO_WINDOW_SAMPLES:
+                        frame = np.pad(frame, (0, SILERO_WINDOW_SAMPLES - len(frame)))
+                    det.accept_waveform(frame)
+                    pos += SILERO_WINDOW_SAMPLES
+                det.flush()
+                while not det.empty():
+                    seg = det.front
+                    start_s = max(0.0, float(seg.start) / float(TARGET_SAMPLE_RATE) - padding_s)
+                    dur_s = float(len(seg.samples)) / float(TARGET_SAMPLE_RATE)
+                    end_s = min(len(audio) / float(TARGET_SAMPLE_RATE), float(seg.start) / float(TARGET_SAMPLE_RATE) + dur_s + padding_s)
+                    det.pop()
+                    if end_s > start_s:
+                        raw_spans.append((start_s, end_s))
+                det.reset()
 
         if not raw_spans:
             return []

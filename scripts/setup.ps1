@@ -2,7 +2,11 @@ param(
     [switch]$AutoApprove,
     [switch]$SkipModelDownload,
     [switch]$CheckOnly,
-    [switch]$SkipFrontend
+    [switch]$SkipFrontend,
+    [ValidateSet("Minimal", "Recommended", "Full", "Custom", "Skip", "interactive")]
+    [string]$Mode = "Recommended",
+    [ValidateSet("balanced", "quality", "speed", "low_memory")]
+    [string]$Priority = "balanced"
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +54,11 @@ try {
 
     & $VenvPy -m backend.studio.cli doctor --json
     if ($LASTEXITCODE -ne 0) { throw "audio-studio doctor check failed" }
+
+    $wizardArgs = @("scripts/setup_wizard.py", "--mode", $(if ($SkipModelDownload) { "Skip" } else { $Mode }), "--priority", $Priority)
+    if ($AutoApprove) { $wizardArgs += "--auto-approve" }
+    & $VenvPy @wizardArgs
+    if ($LASTEXITCODE -ne 0) { throw "setup_wizard failed" }
 } finally {
     Pop-Location
 }

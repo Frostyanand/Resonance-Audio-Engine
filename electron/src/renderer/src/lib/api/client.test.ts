@@ -274,6 +274,9 @@ describe("deployment API base", () => {
     expect(rewriteDevApiProxyPath("/api/mcp/bindings")).toBe(
       "/api/mcp/bindings",
     );
+    expect(rewriteDevApiProxyPath("/api/v1/hardware")).toBe(
+      "/api/v1/hardware",
+    );
   });
 });
 

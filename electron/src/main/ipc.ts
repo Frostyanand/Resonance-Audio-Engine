@@ -567,9 +567,17 @@ export function registerIpc(
   });
   handle(CHANNELS.backendWebsocketUrl, async (event, raw: unknown) => {
     assertTrustedTopLevelFrame(event);
-    if (raw !== '/ws/transcribe' && raw !== '/ws/events' && raw !== '/ws/tts')
-      throw new Error('Unsupported backend WebSocket path');
-    return supervisor.websocketUrl(raw);
+    if (
+      raw === '/ws/transcribe' ||
+      raw === '/ws/events' ||
+      raw === '/ws/tts'
+    ) {
+      return supervisor.websocketUrl(raw);
+    }
+    if (typeof raw === 'string' && /^\/api\/v1\/ws\/conversation\/[A-Za-z0-9_-]+$/.test(raw)) {
+      return supervisor.websocketUrl(raw as `/api/v1/ws/${string}`);
+    }
+    throw new Error('Unsupported backend WebSocket path');
   });
   handle(CHANNELS.maintenanceScanReset, async (event) => {
     const owner = getMainWindow();

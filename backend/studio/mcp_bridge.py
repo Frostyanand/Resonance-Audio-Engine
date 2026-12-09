@@ -376,6 +376,160 @@ def register_studio_mcp_tools(
         """Open Windows microphone briefly, measure signal metrics + VAD, and delete temp audio."""
         return await _post_json("/api/v1/devices/mic-test", {"device_index": device_index, "duration_s": duration_s}, timeout=20.0)
 
+    @mcp.tool(
+        name="studio_capabilities",
+        title="List Audio Studio capabilities, runtime backends, and active bindings",
+        annotations=read_only,
+    )
+    async def studio_capabilities() -> dict[str, Any]:
+        """Inspect abstract capabilities, detected runtime backends (CUDA/CPU/ONNX/DirectML), and active selections."""
+        return await _get_json("/api/v1/capabilities")
+
+    @mcp.tool(
+        name="studio_capability_swap",
+        title="Atomically swap active model for a capability",
+        annotations=creates,
+    )
+    async def studio_capability_swap(
+        capability: str,
+        model_id: str,
+        device: str = "auto",
+        test_load: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically swap active model for a capability (`asr`, `tts`, `vad`, etc.) with rollback on failure."""
+        return await _post_json(
+            f"/api/v1/capabilities/{quote(capability, safe='')}/swap",
+            {"model_id": model_id, "device": device, "test_load": test_load},
+            timeout=90.0,
+        )
+
+    @mcp.tool(
+        name="studio_profile_select",
+        title="Switch Audio Studio model configuration profile",
+        annotations=creates,
+    )
+    async def studio_profile_select(profile: str) -> dict[str, Any]:
+        """Select a configuration profile (`Low Resource`, `Balanced`, `High Quality`, `Fastest Response`, `CPU Only`)."""
+        return await _post_json("/api/v1/profiles/select", {"profile": profile}, timeout=15.0)
+
+    @mcp.tool(
+        name="studio_pipelines_list",
+        title="List saved Audio Studio DAG pipelines & templates",
+        annotations=read_only,
+    )
+    async def studio_pipelines_list(templates_only: bool = False) -> dict[str, Any]:
+        """List saved custom DAG pipelines and built-in workflow templates."""
+        suffix = "?templates_only=true" if templates_only else ""
+        return await _get_json(f"/api/v1/pipelines{suffix}")
+
+    @mcp.tool(
+        name="studio_pipeline_plan",
+        title="Generate a resource-aware DAG ExecutionPlan",
+        annotations=read_only,
+    )
+    async def studio_pipeline_plan(
+        pipeline_id: str,
+        model_overrides: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Preview resource requirements, model substitutions, and parallelism before executing a pipeline."""
+        return await _post_json(
+            "/api/v1/pipelines/plan",
+            {"pipeline_id": pipeline_id, "model_overrides": model_overrides or {}},
+            timeout=20.0,
+        )
+
+    @mcp.tool(
+        name="studio_pipeline_execute",
+        title="Execute a DAG pipeline with checkpointing",
+        annotations=creates,
+    )
+    async def studio_pipeline_execute(
+        pipeline_id: str,
+        inputs: dict[str, Any] | None = None,
+        model_overrides: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a DAG pipeline by ID (`tpl_audio_transcription`, `tpl_enhance_transcription`, etc.)."""
+        return await _post_json(
+            f"/api/v1/pipelines/{quote(pipeline_id, safe='')}/execute",
+            {"inputs": inputs or {}, "model_overrides": model_overrides or {}},
+            timeout=300.0,
+        )
+
+    @mcp.tool(
+        name="studio_pipeline_run_status",
+        title="Inspect status & checkpoints of a DAG pipeline run",
+        annotations=read_only,
+    )
+    async def studio_pipeline_run_status(run_id: str) -> dict[str, Any]:
+        """Inspect stage states, intermediate outputs, and logs for a DAG pipeline run."""
+        return await _get_json(f"/api/v1/pipelines/runs/{quote(run_id, safe='')}")
+
+    @mcp.tool(
+        name="studio_brain_contract",
+        title="Export Master Brain capability integration contract",
+        annotations=read_only,
+    )
+    async def studio_brain_contract() -> dict[str, Any]:
+        """Export versioned capability schema & active defaults for external orchestrator/brain integration."""
+        return await _get_json("/api/v1/brain/contract")
+
+    @mcp.tool(
+        name="studio_brain_invoke",
+        title="Invoke an Audio Studio capability via Master Brain contract",
+        annotations=creates,
+    )
+    async def studio_brain_invoke(
+        capability: str,
+        input_data: dict[str, Any] | None = None,
+        parameters: dict[str, Any] | None = None,
+        model_id: str = "",
+        execution_mode: str = "sync",
+    ) -> dict[str, Any]:
+        """Execute any Audio Studio capability via decoupled versioned v1.0.0 contract."""
+        return await _post_json(
+            "/api/v1/brain/invoke",
+            {
+                "capability": capability,
+                "input_data": input_data or {},
+                "parameters": parameters or {},
+                "model_id": model_id,
+                "execution_mode": execution_mode,
+            },
+            timeout=180.0,
+        )
+
+    @mcp.tool(
+        name="studio_nodes",
+        title="List distributed Audio Studio compute nodes",
+        annotations=read_only,
+    )
+    async def studio_nodes() -> dict[str, Any]:
+        """Inspect registered remote compute nodes and local node capability advertisement."""
+        return await _get_json("/api/v1/nodes")
+
+    @mcp.tool(
+        name="studio_node_register",
+        title="Register a remote Audio Studio worker node",
+        annotations=creates,
+    )
+    async def studio_node_register(
+        node_id: str,
+        endpoint_url: str,
+        supported_capabilities: list[str] | None = None,
+        gpu_vram_mb: int = 0,
+    ) -> dict[str, Any]:
+        """Register a distributed worker node endpoint for multi-node DAG stage scheduling."""
+        return await _post_json(
+            "/api/v1/nodes/register",
+            {
+                "node_id": node_id,
+                "endpoint_url": endpoint_url,
+                "supported_capabilities": supported_capabilities or ["asr", "tts", "speech_enhancement"],
+                "gpu_vram_mb": gpu_vram_mb,
+            },
+            timeout=15.0,
+        )
+
     @mcp.resource("studio://hardware", name="studio_hardware_resource", mime_type="application/json")
     async def resource_studio_hardware() -> str:
         data = await _get_json("/api/v1/hardware")

@@ -18,7 +18,17 @@ from urllib.parse import unquote, urlparse
 import httpx
 import yaml
 
+from .adapter_sdk import load_dropin_manifests, validate_custom_manifest_payload
 from .artifacts import utc_now_iso
+from .capabilities import (
+    CONFIGURATION_PROFILES,
+    ExecutionCombination,
+    ModelAdapterContractV1,
+    default_capabilities_for_role,
+    default_execution_matrix,
+    probe_available_runtime_backends,
+    select_execution_backend,
+)
 from .db import StudioDatabase
 from .errors import StudioError
 from .hardware import HardwareSnapshot, probe_hardware
@@ -106,6 +116,62 @@ class ModelManifest:
     staged_relpath: str = ""
     adapter_spec: str = ""
     python_executable: str = ""
+    contract_version: str = "1.0.0"
+    capabilities: list[str] = field(default_factory=list)
+    execution_combinations: list[dict[str, Any]] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    known_limitations: list[str] = field(default_factory=list)
+    estimated_cold_start_ms: int = 1500
+
+    def __post_init__(self) -> None:
+        if not self.capabilities:
+            self.capabilities = default_capabilities_for_role(
+                self.role,
+                supports_streaming=self.supports_streaming,
+                supports_cloning=self.supports_cloning,
+                supports_diarization=self.supports_diarization,
+            )
+        if not self.execution_combinations:
+            self.execution_combinations = [
+                c.to_dict() for c in default_execution_matrix(self.backend, self.quantization, self.vram_est_mb)
+            ]
+
+    def to_contract(self) -> ModelAdapterContractV1:
+        combos = [
+            ExecutionCombination(
+                backend=str(c.get("backend") or "cpu"),
+                device=str(c.get("device") or "cpu"),
+                precision=str(c.get("precision") or "fp32"),
+                supported=bool(c.get("supported", True)),
+                notes=str(c.get("notes") or ""),
+            )
+            for c in (self.execution_combinations or [])
+            if isinstance(c, dict)
+        ]
+        return ModelAdapterContractV1(
+            contract_version=self.contract_version,
+            model_id=self.model_id,
+            display_name=self.label or self.model_id,
+            version=self.variant,
+            provider=self.family,
+            capabilities=list(self.capabilities),
+            languages=list(self.languages),
+            supports_streaming=self.supports_streaming,
+            supports_cloning=self.supports_cloning,
+            supports_diarization=self.supports_diarization,
+            execution_combinations=combos,
+            quantizations=[self.quantization],
+            min_vram_mb=self.vram_est_mb,
+            recommended_vram_mb=int(self.vram_est_mb * 1.25) if self.vram_est_mb else 0,
+            min_ram_mb=self.ram_est_mb,
+            recommended_ram_mb=int(self.ram_est_mb * 1.25),
+            disk_mb=self.disk_mb,
+            dependencies=list(self.dependencies),
+            loading_strategy=self.runner_type,
+            estimated_cold_start_ms=self.estimated_cold_start_ms,
+            known_limitations=list(self.known_limitations),
+            license=self.license,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -139,6 +205,12 @@ class ModelManifest:
             staged_relpath=str(raw.get("staged_relpath") or ""),
             adapter_spec=str(raw.get("adapter_spec") or ""),
             python_executable=str(raw.get("python_executable") or ""),
+            contract_version=str(raw.get("contract_version") or "1.0.0"),
+            capabilities=[str(x) for x in (raw.get("capabilities") or [])],
+            execution_combinations=[dict(x) for x in (raw.get("execution_combinations") or []) if isinstance(x, dict)],
+            dependencies=[str(x) for x in (raw.get("dependencies") or [])],
+            known_limitations=[str(x) for x in (raw.get("known_limitations") or [])],
+            estimated_cold_start_ms=int(raw.get("estimated_cold_start_ms", 1500)),
         )
 
 
@@ -499,6 +571,14 @@ class ModelRegistry:
                 )
                 self._manifests[m.model_id] = m
 
+        for custom_dir in (
+            self.paths.models_dir / "_custom_manifests",
+            self.paths.data_dir / "models" / "_custom_manifests",
+        ):
+            for entry in load_dropin_manifests(custom_dir):
+                m = ModelManifest.from_dict(entry)
+                self._manifests[m.model_id] = m
+
     def _sync_custom_and_existing_state(self) -> None:
         now = utc_now_iso()
         with self._lock:
@@ -633,6 +713,286 @@ class ModelRegistry:
                 continue
             out.append(item)
         return out
+
+    def register_custom_manifest_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate a custom ModelAdapterContractV1 manifest and persist it safely."""
+        normalized, warnings = validate_custom_manifest_payload(payload)
+        m = ModelManifest.from_dict(normalized)
+        res = self.register_manifest(m)
+        return {"ok": True, "model": res, "warnings": warnings, "contract": m.to_contract().to_dict()}
+
+    def _get_pref(self, key: str, default: Any) -> Any:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT pref_value_json FROM studio_preferences WHERE pref_key = ?",
+                (key,),
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(str(row["pref_value_json"]))
+        except Exception:
+            return default
+
+    def _set_pref(self, key: str, val: Any) -> None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO studio_preferences (pref_key, pref_value_json, updated_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(pref_key) DO UPDATE SET
+                    pref_value_json = excluded.pref_value_json,
+                    updated_utc = excluded.updated_utc
+                """,
+                (key, json.dumps(val), now),
+            )
+
+    def get_configuration_profile(self) -> dict[str, Any]:
+        """Return active configuration profile (`Balanced`, `Low Resource`, etc.) and capability overrides."""
+        saved = self._get_pref("active_profile", {"name": "Balanced", "overrides": {}})
+        name = str(saved.get("name") or "Balanced")
+        if name not in CONFIGURATION_PROFILES:
+            name = "Balanced"
+        base = dict(CONFIGURATION_PROFILES[name])
+        selections = dict(self._get_pref("capability_selections", {}))
+        return {
+            "ok": True,
+            "profile": name,
+            "profile_spec": base,
+            "available_profiles": list(CONFIGURATION_PROFILES.keys()),
+            "capability_selections": selections,
+            "overrides": dict(saved.get("overrides") or {}),
+        }
+
+    def set_configuration_profile(
+        self,
+        profile_name: str,
+        *,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Switch active configuration profile (`Low Resource`, `Balanced`, `High Quality`, etc.)."""
+        if profile_name not in CONFIGURATION_PROFILES:
+            raise StudioError(
+                f"Unknown configuration profile '{profile_name}'",
+                error_code="invalid_profile",
+                stage="model_registry",
+                retryable=False,
+                status_code=400,
+            )
+        self._set_pref("active_profile", {"name": profile_name, "overrides": dict(overrides or {})})
+        return self.get_configuration_profile()
+
+    def get_active_selections(self) -> dict[str, dict[str, Any]]:
+        """Return merged effective per-capability model/backend selections."""
+        prof_info = self.get_configuration_profile()
+        spec = prof_info["profile_spec"]
+        merged: dict[str, dict[str, Any]] = {}
+        for cap, mid in (spec.get("defaults") or {}).items():
+            merged[cap] = {
+                "model_id": mid,
+                "device": spec.get("preferred_device", "auto"),
+                "precision": spec.get("preferred_precision", ""),
+                "source": f"profile:{prof_info['profile']}",
+            }
+        for cap, sel in (prof_info.get("capability_selections") or {}).items():
+            if isinstance(sel, dict) and sel.get("model_id"):
+                merged[cap] = {**sel, "source": "user_selection"}
+        return merged
+
+    def resolve_capability(
+        self,
+        capability: str,
+        *,
+        preferred_model_id: str = "",
+        preferred_device: str = "auto",
+        preferred_backend: str = "",
+        preferred_precision: str = "",
+        hw: HardwareSnapshot | None = None,
+    ) -> dict[str, Any]:
+        """Resolve best installed/eligible model + valid execution backend for an abstract capability."""
+        cap = (capability or "asr").strip().lower()
+        snap = hw or probe_hardware(self.paths)
+        runtime_backends = probe_available_runtime_backends()
+        active_map = self.get_active_selections()
+        active_entry = active_map.get(cap) or {}
+
+        requested_id = (preferred_model_id or "").strip()
+        if requested_id and requested_id != "auto":
+            candidate_ids = [requested_id]
+        else:
+            candidate_ids = []
+            if active_entry.get("model_id"):
+                candidate_ids.append(str(active_entry["model_id"]))
+            # Add installed models advertising this capability, then staged/registered ones
+            for m_info in sorted(
+                self.list_models(),
+                key=lambda x: (
+                    0 if x["state"] in {"LOADED", "READY", "UNLOADED"} else (1 if x.get("staged_available") else 2),
+                    x.get("vram_est_mb", 0),
+                ),
+            ):
+                caps = m_info.get("capabilities") or []
+                if cap in caps or m_info.get("role") == cap:
+                    if m_info["model_id"] not in candidate_ids:
+                        candidate_ids.append(m_info["model_id"])
+
+        free_ram = int(snap.free_ram_mb or 0)
+        fallback_match: dict[str, Any] | None = None
+        for cid in candidate_ids:
+            m = self.get_manifest(cid)
+            info = self.get_model(cid)
+            if m is None or info is None:
+                continue
+            if (requested_id in {"", "auto"}) and info["state"] not in {"READY", "LOADED", "UNLOADED"} and not info.get("staged_available"):
+                continue
+            contract = m.to_contract()
+            bsel = select_execution_backend(
+                contract.execution_combinations,
+                preferred_backend=preferred_backend or str(active_entry.get("backend") or ""),
+                preferred_device=(preferred_device if preferred_device != "auto" else str(active_entry.get("device") or "auto")),
+                preferred_precision=preferred_precision or str(active_entry.get("precision") or ""),
+                available_vram_mb=snap.free_vram_mb if snap.nvidia_gpu_found else 0,
+                min_vram_mb=contract.min_vram_mb,
+                runtime_backends=runtime_backends,
+            )
+            if bsel.selected_backend == "none":
+                continue
+            match_payload = {
+                "ok": True,
+                "capability": cap,
+                "model_id": cid,
+                "state": info["state"],
+                "backend_selection": bsel.to_dict(),
+                "contract": contract.to_dict(),
+                "fallback_from": requested_id if requested_id and requested_id != cid else "",
+            }
+            if (requested_id in {"", "auto"}) and free_ram > 0 and contract.min_ram_mb > max(256, free_ram - 150):
+                if fallback_match is None:
+                    fallback_match = match_payload
+                continue
+            return match_payload
+
+        if fallback_match is not None:
+            return fallback_match
+
+        raise StudioError(
+            f"No compatible model found for capability '{cap}' on current hardware/runtime",
+            error_code="capability_unavailable",
+            stage="capability_resolve",
+            retryable=False,
+            status_code=404,
+            details={"capability": cap, "requested_model": preferred_model_id},
+        )
+
+    def swap_capability_model(
+        self,
+        capability: str,
+        new_model_id: str,
+        *,
+        worker_supervisor: Any | None = None,
+        device: str = "auto",
+        backend: str = "",
+        precision: str = "",
+        test_load: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically swap the active model for `capability`, rolling back safely if loading fails."""
+        cap = (capability or "").strip().lower()
+        target_info = self.get_model(new_model_id)
+        target_manifest = self.get_manifest(new_model_id)
+        if target_info is None or target_manifest is None:
+            raise StudioError(
+                f"Unknown model_id '{new_model_id}'",
+                error_code="model_not_found",
+                stage="model_swap",
+                retryable=False,
+                status_code=404,
+            )
+        if target_info["state"] not in {"READY", "LOADED", "UNLOADED"}:
+            raise StudioError(
+                f"Cannot activate '{new_model_id}' while in state {target_info['state']}; install first",
+                error_code="model_not_ready",
+                stage="model_swap",
+                retryable=False,
+                status_code=409,
+            )
+
+        with self._lock:
+            selections = dict(self._get_pref("capability_selections", {}))
+            previous = dict(selections.get(cap) or {})
+            prev_model_id = str(previous.get("model_id") or "")
+
+            bsel = select_execution_backend(
+                target_manifest.to_contract().execution_combinations,
+                preferred_backend=backend,
+                preferred_device=device,
+                preferred_precision=precision,
+                available_vram_mb=999999,  # checked dynamically if worker loads
+                min_vram_mb=target_manifest.vram_est_mb,
+            )
+            if bsel.selected_backend == "none":
+                raise StudioError(
+                    f"Model '{new_model_id}' is incompatible with host runtime backends: {bsel.reason}",
+                    error_code="backend_incompatible",
+                    stage="model_swap",
+                    retryable=False,
+                    status_code=409,
+                )
+
+            # Check whether previous worker is busy before attempting unload
+            if worker_supervisor is not None and prev_model_id and prev_model_id != new_model_id:
+                prev_info = self.get_model(prev_model_id)
+                if prev_info and prev_info["state"] == "BUSY":
+                    raise StudioError(
+                        f"Active model '{prev_model_id}' is currently BUSY; swap aborted safely",
+                        error_code="model_in_use",
+                        stage="model_swap",
+                        retryable=True,
+                        status_code=409,
+                    )
+
+            unloaded_prev = False
+            if worker_supervisor is not None:
+                if prev_model_id and prev_model_id != new_model_id:
+                    unloaded_prev = bool(worker_supervisor.unload_model(prev_model_id).get("unloaded"))
+                if test_load:
+                    try:
+                        worker_supervisor.load_model(new_model_id, device=bsel.selected_device, task_type=cap)
+                    except Exception as exc:
+                        # Rollback cleanly: restore previous selection and attempt reload if previously loaded
+                        if unloaded_prev and prev_model_id:
+                            try:
+                                worker_supervisor.load_model(
+                                    prev_model_id,
+                                    device=str(previous.get("device") or "auto"),
+                                    task_type=cap,
+                                )
+                            except Exception:
+                                pass
+                        raise StudioError(
+                            f"Atomic model swap to '{new_model_id}' failed; rolled back cleanly: {exc}",
+                            error_code="model_swap_failed",
+                            stage="model_swap",
+                            retryable=True,
+                            status_code=500,
+                        ) from exc
+
+            new_entry = {
+                "model_id": new_model_id,
+                "backend": bsel.selected_backend,
+                "device": bsel.selected_device,
+                "precision": bsel.selected_precision,
+                "swapped_utc": utc_now_iso(),
+            }
+            selections[cap] = new_entry
+            self._set_pref("capability_selections", selections)
+            return {
+                "ok": True,
+                "capability": cap,
+                "previous_selection": previous,
+                "active_selection": new_entry,
+                "backend_selection": bsel.to_dict(),
+            }
 
     def transition_state(
         self,
@@ -955,62 +1315,20 @@ class ModelRegistry:
             error_message="",
         )
 
-    def recommend_models(self, hw: HardwareSnapshot | None = None) -> dict[str, Any]:
-        """Recommend optimal models per role given measured hardware tier & VRAM/RAM budget."""
+    def recommend_models(
+        self,
+        hw: HardwareSnapshot | None = None,
+        *,
+        priority: str = "balanced",
+    ) -> dict[str, Any]:
+        """Recommend optimal models per role given measured hardware tier, backends, & VRAM/RAM budget."""
+        from .recommender import recommend_models_for_hardware
+
         snap = hw or probe_hardware(self.paths)
-        host_tier_rank = _TIER_ORDER.get(snap.tier, 1)
-        gpu_vram = snap.total_vram_mb if snap.nvidia_gpu_found else 0
-        ram_budget = max(snap.usable_ram_budget_mb, snap.free_ram_mb)
-
-        by_role: dict[str, list[dict[str, Any]]] = {}
-        for item in self.list_models():
-            role = item["role"]
-            min_rank = _TIER_ORDER.get(item["min_tier"], 1)
-            fits_tier = min_rank <= host_tier_rank
-            fits_vram = (item["vram_est_mb"] == 0) or (gpu_vram > 0 and item["vram_est_mb"] <= gpu_vram)
-            fits_ram = item["ram_est_mb"] <= max(ram_budget, snap.total_ram_mb)
-            feasible = fits_tier and fits_vram and fits_ram
-            entry = {
-                "model_id": item["model_id"],
-                "label": item["label"],
-                "role": role,
-                "min_tier": item["min_tier"],
-                "vram_est_mb": item["vram_est_mb"],
-                "ram_est_mb": item["ram_est_mb"],
-                "quantization": item["quantization"],
-                "state": item["state"],
-                "staged_available": item["staged_available"],
-                "feasible": feasible,
-                "reason": (
-                    f"Fits {snap.tier} (VRAM={gpu_vram}MB, RAM_budget={ram_budget}MB)"
-                    if feasible
-                    else f"Exceeds host tier/budget ({snap.tier}, needs {item['min_tier']} / {item['vram_est_mb']}MB VRAM)"
-                ),
-            }
-            by_role.setdefault(role, []).append(entry)
-
-        recommendations: dict[str, Any] = {}
-        for role, candidates in sorted(by_role.items()):
-            feasible_cands = [c for c in candidates if c["feasible"]]
-            ranked = sorted(
-                feasible_cands or candidates,
-                key=lambda c: (
-                    0 if c["state"] in {"READY", "LOADED"} else (1 if c["staged_available"] else 2),
-                    0 if c["feasible"] else 1,
-                    c["vram_est_mb"],
-                ),
-            )
-            recommendations[role] = {
-                "primary": ranked[0] if ranked else None,
-                "alternatives": ranked[1:4],
-            }
-
-        return {
-            "ok": True,
-            "tier": snap.tier,
-            "tier_policy": snap.tier_policy,
-            "nvidia_gpu_found": snap.nvidia_gpu_found,
-            "total_vram_mb": gpu_vram,
-            "usable_ram_budget_mb": ram_budget,
-            "recommendations": recommendations,
-        }
+        out = recommend_models_for_hardware(self.list_models(), snap, priority=priority)
+        for role_entry in (out.get("recommendations") or {}).values():
+            if isinstance(role_entry, dict) and role_entry.get("primary") is None:
+                alts = role_entry.get("alternatives") or []
+                if alts:
+                    role_entry["primary"] = alts[0]
+        return out

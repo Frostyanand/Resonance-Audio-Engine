@@ -341,3 +341,98 @@ def test_acoustic_multispeaker_job_cli_and_mcp(isolated_rt_env: tuple[Path, str]
     assert r_out["speaker_map"] == {"Speaker 1": "Moderator", "Speaker 2": "Guest"}
     rt.workers.shutdown_all()
     assert rt.resources.list_leases() == []
+
+
+def test_neural_wespeaker_diarization_multispeaker_der_jer_and_overlap(
+    isolated_rt_env: tuple[Path, str], tmp_path: Path
+) -> None:
+    """Validate Silero VAD + WeSpeaker ResNet34 LM neural diarizer on 2, 3, 4 real speakers + overlap."""
+    from studio.diarization import evaluate_diarization
+
+    corpus_dir = JARVIS_ROOT / "workspaces" / "audio-engine" / "test_corpus" / "indian_english"
+    clips = [corpus_dir / f"nptel_{idx:03d}.wav" for idx in (0, 1, 2, 4)]
+    assert all(p.is_file() for p in clips)
+
+    rt = get_studio_runtime()
+    gap = np.zeros(int(0.45 * 16000), dtype=np.float32)
+
+    waves: list[np.ndarray] = []
+    for p in clips:
+        raw, sr = sf.read(str(p), dtype="float32")
+        w = _resample_16k(raw, sr)
+        waves.append(w[: min(len(w), 16000 * 5)])
+
+    # 1. 3-speaker annotated Indian English meeting (A -> B -> C -> A)
+    ref_turns: list[tuple[float, float, str]] = []
+    chunks: list[np.ndarray] = []
+    cur = 0.0
+    for idx, label in ((0, "Ref_A"), (1, "Ref_B"), (2, "Ref_C"), (0, "Ref_A")):
+        w = waves[idx]
+        dur = len(w) / 16000.0
+        ref_turns.append((cur, cur + dur, label))
+        chunks.append(w)
+        chunks.append(gap)
+        cur += dur + 0.45
+
+    mix_3spk = tmp_path / "real_3spk_nptel.wav"
+    sf.write(str(mix_3spk), np.concatenate(chunks), 16000, subtype="PCM_16")
+
+    res3 = rt.diarization.diarize(
+        audio_path=str(mix_3spk),
+        asr_model_id="studio/qwen3-asr-0.6b-int8",
+        diarization_backend="neural_wespeaker",
+        cluster_threshold=0.45,
+        export_formats=["json"],
+    )
+    assert res3["ok"] is True
+    assert res3["diarization_backend"] == "neural_wespeaker"
+    metrics3 = evaluate_diarization(ref_turns, res3["turns"])
+    assert metrics3["ref_speaker_count"] == 3
+    assert metrics3["hyp_speaker_count"] == 3, f"Expected 3 speakers, got {metrics3}"
+    assert metrics3["der"] < 0.25, f"DER too high: {metrics3}"
+    assert metrics3["jer"] < 0.30, f"JER too high: {metrics3}"
+
+    # 2. 4-speaker test with explicit upper bound
+    chunks4: list[np.ndarray] = []
+    ref4: list[tuple[float, float, str]] = []
+    cur = 0.0
+    for idx in range(4):
+        w = waves[idx]
+        dur = len(w) / 16000.0
+        ref4.append((cur, cur + dur, f"Ref_{idx}"))
+        chunks4.append(w)
+        chunks4.append(gap)
+        cur += dur + 0.45
+    mix_4spk = tmp_path / "real_4spk_nptel.wav"
+    sf.write(str(mix_4spk), np.concatenate(chunks4), 16000, subtype="PCM_16")
+    res4 = rt.diarization.diarize(
+        audio_path=str(mix_4spk),
+        asr_model_id="studio/qwen3-asr-0.6b-int8",
+        diarization_backend="neural_wespeaker",
+        cluster_threshold=0.45,
+        export_formats=["json"],
+    )
+    metrics4 = evaluate_diarization(ref4, res4["turns"])
+    assert metrics4["hyp_speaker_count"] == 4, f"Expected 4 speakers, got {metrics4}"
+    assert metrics4["der"] < 0.30, f"4-spk DER too high: {metrics4}"
+
+    # 3. Overlapping 2-speaker speech test (Spk0 leads -> simultaneous barge-in overlap -> Spk1 finishes)
+    sp0 = waves[0][: 16000 * 4]
+    sp1 = waves[1][: 16000 * 4]
+    ov_audio = np.zeros(int(16000 * 6.5), dtype=np.float32)
+    ov_audio[: len(sp0)] += sp0
+    ov_audio[int(2.2 * 16000) : int(2.2 * 16000) + len(sp1)] += sp1
+    ov_wav = tmp_path / "real_overlap_nptel.wav"
+    sf.write(str(ov_wav), np.clip(ov_audio, -1.0, 1.0), 16000, subtype="PCM_16")
+    res_ov = rt.diarization.diarize(
+        audio_path=str(ov_wav),
+        asr_model_id="studio/qwen3-asr-0.6b-int8",
+        diarization_backend="neural_wespeaker",
+        num_speakers=2,
+        export_formats=["json"],
+    )
+    turn_speakers = {t["speaker"] for t in res_ov["turns"] if t["speaker"] != "speaker_unknown"}
+    assert len(turn_speakers) == 2
+    assert any(t.get("confidence", 0.0) > 0.35 for t in res_ov["turns"])
+    rt.workers.shutdown_all()
+    assert rt.resources.list_leases() == []
