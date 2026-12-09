@@ -2457,7 +2457,8 @@
     "settings": "Inställningar",
     "design": "Röstdesign",
     "clone": "Röstkloning",
-    "automate": "Automatisera"
+    "automate": "Automatisera",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Rösten låst! Identiteten är nu konsekvent över alla generationer.",

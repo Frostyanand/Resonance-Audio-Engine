@@ -2457,7 +2457,8 @@
     "design": "आवाज डिजाइन",
     "clone": "आवाज़ की क्लोनिंग",
     "dictation": "श्रुतलेखन",
-    "automate": "स्वचालन"
+    "automate": "स्वचालन",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "आवाज लॉक! पहचान अब सभी पीढ़ियों में एक समान है।",

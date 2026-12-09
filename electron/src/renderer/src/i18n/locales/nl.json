@@ -2457,7 +2457,8 @@
     "design": "Stemontwerp",
     "clone": "Stemklonen",
     "dictation": "Dicteren",
-    "automate": "Automatiseren"
+    "automate": "Automatiseren",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Stem vergrendeld! Identiteit is nu consistent voor alle generaties.",

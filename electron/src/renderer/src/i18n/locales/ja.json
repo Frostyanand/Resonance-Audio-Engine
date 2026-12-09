@@ -2457,7 +2457,8 @@
     "design": "音声デザイン",
     "clone": "音声クローン",
     "dictation": "音声入力",
-    "automate": "自動化"
+    "automate": "自動化",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "音声ロックされてる！アイデンティティはすべての世代にわたって一貫しています。",

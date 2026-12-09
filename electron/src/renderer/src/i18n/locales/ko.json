@@ -2457,7 +2457,8 @@
     "settings": "설정",
     "design": "음성 디자인",
     "clone": "음성 복제",
-    "automate": "자동화"
+    "automate": "자동화",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "lock_failed": "프로필을 잠그지 못했습니다.",

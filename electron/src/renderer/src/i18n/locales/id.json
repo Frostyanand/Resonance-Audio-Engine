@@ -2457,7 +2457,8 @@
     "settings": "Pengaturan",
     "design": "Desain Suara",
     "clone": "Kloning suara",
-    "automate": "Otomatisasi"
+    "automate": "Otomatisasi",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Suara terkunci! Identitas sekarang konsisten di semua generasi.",

@@ -2457,7 +2457,8 @@
     "design": "聲音設計",
     "clone": "聲音複製",
     "dictation": "聽寫",
-    "automate": "自動化"
+    "automate": "自動化",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "語音鎖定！現在，各代的身份都是一致的。",

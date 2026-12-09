@@ -1663,6 +1663,16 @@ def create_mcp_server(app=None):
             "3. Verify with generate_speech using the returned profile_id and a short sentence."
         )
 
+    from studio.mcp_bridge import register_studio_mcp_tools
+    register_studio_mcp_tools(
+        mcp,
+        _client,
+        read_only=read_only,
+        creates=creates,
+        scrub_fn=_scrubbed,
+        raise_for_status_fn=_raise_for_backend_status,
+    )
+
     return mcp
 
 

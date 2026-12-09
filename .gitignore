@@ -203,3 +203,9 @@ backend/assets/samples/demo/dubbing/*.src.wav
 
 # Per-user Visual Studio Code workspace settings.
 /.vscode/settings.json
+
+# Local installed AI Studio weights and isolated ACE-Step checkout
+/models/
+/.venv-acestep/
+/backend/engines/_acestep15_repo/
+

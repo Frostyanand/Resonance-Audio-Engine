@@ -361,7 +361,8 @@
     "gallery": "Galería",
     "batch_dub": "Dobraxe por lotes",
     "transcribe": "Transcribe",
-    "automate": "Automatizar"
+    "automate": "Automatizar",
+    "audio_studio": "Audio Studio"
   },
   "backend": {
     "starting": "Iniciando o motor local…",

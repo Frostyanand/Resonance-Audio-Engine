@@ -891,6 +891,12 @@ def _phase_a_finalize() -> None:
     for _mod in _router_modules:
         app.include_router(_mod.router)
 
+    # Adaptive Local AI Audio Studio (/api/v1) additive router + restart reconciliation
+    from studio.api_v1 import get_studio_runtime, router as _studio_v1_router
+
+    app.include_router(_studio_v1_router)
+    get_studio_runtime().jobs.reconcile_interrupted_jobs()
+
     # MCP server sub-mounted at /mcp; its session manager is stashed on
     # app.state for Phase B to run. Opt-out via OMNIVOICE_MCP_DISABLE=1;
     # best-effort (SystemExit included, #1156) so a missing mcp package
@@ -1627,6 +1633,12 @@ async def _application_lifespan(app: FastAPI):
         pass
     # Close shared httpx connection pool
     try:
+        from studio.api_v1 import reset_studio_runtime as _reset_studio_runtime
+
+        _reset_studio_runtime()
+    except Exception:
+        pass
+    try:
         from api.http_client import close_http_client
         await close_http_client()
     except Exception:
@@ -1677,6 +1689,9 @@ app = FastAPI(
     docs_url=None,       # Disabled — replaced by Scalar at /docs
     redoc_url=None,      # Disabled — Scalar covers this
 )
+
+from studio.errors import StudioError as _StudioError, studio_error_handler as _studio_error_handler
+app.add_exception_handler(_StudioError, _studio_error_handler)
 
 
 @app.post("/system/shutdown-intent", include_in_schema=False)

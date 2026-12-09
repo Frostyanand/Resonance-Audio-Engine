@@ -269,6 +269,7 @@ omnivoice-infer = "omnivoice.cli.infer:main"
 omnivoice-infer-batch = "omnivoice.cli.infer_batch:main"
 omnivoice-demo = "omnivoice.cli.demo:main"
 omnivoice-dub = "omnivoice.cli.dub:main"
+audio-studio = "backend.studio.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/VoiceStudio-Labs/VoiceStudio"

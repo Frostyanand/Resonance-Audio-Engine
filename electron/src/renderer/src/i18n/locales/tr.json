@@ -2457,7 +2457,8 @@
     "settings": "Ayarlar",
     "design": "Ses Tasarımı",
     "clone": "Ses klonlama",
-    "automate": "Otomasyon"
+    "automate": "Otomasyon",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Ses kilitli! Kimlik artık tüm nesiller arasında tutarlıdır.",

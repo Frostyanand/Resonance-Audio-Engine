@@ -2459,7 +2459,8 @@
     "settings": "Paramètres",
     "design": "Conception vocale",
     "clone": "Clonage vocal",
-    "automate": "Automatiser"
+    "automate": "Automatiser",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Voix verrouillée ! L’identité est désormais cohérente à travers toutes les générations.",

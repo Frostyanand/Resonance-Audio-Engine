@@ -48,6 +48,10 @@ const ApiActivityPage = lazyRouteComponent(
   () => import('@/features/api-activity/api-activity-page'),
   'ApiActivityPage',
 );
+const AudioStudioPage = lazyRouteComponent(
+  () => import('@/features/audio-studio/audio-studio-page'),
+  'AudioStudioPage',
+);
 const IntegrationDetailPage = lazyRouteComponent(
   () => import('@/features/integrations/integration-detail-page'),
   'IntegrationDetailPage',
@@ -80,6 +84,7 @@ export const PAGES = [
   IntegrationsPage,
   IntegrationDetailPage,
   ApiActivityPage,
+  AudioStudioPage,
   SettingsPage,
   ProPage,
 ];
@@ -229,6 +234,11 @@ export const apiActivityRoute = createRoute({
   path: '/api-activity',
   component: ApiActivityPage,
 });
+export const audioStudioRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/audio-studio',
+  component: AudioStudioPage,
+});
 export const integrationDetailRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/integrations/$slug',
@@ -372,6 +382,7 @@ export const routeTree = rootRoute.addChildren([
   workflowsRoute,
   integrationsRoute,
   apiActivityRoute,
+  audioStudioRoute,
   integrationDetailRoute,
   batchRoute,
   galleryRoute,

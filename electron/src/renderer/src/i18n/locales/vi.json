@@ -2457,7 +2457,8 @@
     "design": "Thiết kế giọng nói",
     "clone": "Nhân bản giọng nói",
     "dictation": "Nhập liệu bằng giọng nói",
-    "automate": "Tự động hóa"
+    "automate": "Tự động hóa",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Giọng nói bị khóa! Bản sắc bây giờ nhất quán qua tất cả các thế hệ.",

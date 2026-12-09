@@ -2457,7 +2457,8 @@
     "settings": "Einstellungen",
     "design": "Sprachdesign",
     "clone": "Stimmklonen",
-    "automate": "Automatisieren"
+    "automate": "Automatisieren",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Stimme gesperrt! Die Identität ist nun über alle Generationen hinweg einheitlich.",

@@ -41,7 +41,8 @@ type Destination = readonly [
     | '/personas'
     | '/workflows'
     | '/integrations'
-    | '/api-activity',
+    | '/api-activity'
+    | '/audio-studio',
   label: string,
   icon: typeof AudioLinesIcon,
   activate?: () => void,
@@ -68,6 +69,7 @@ const projectsDestination: Destination = ['/projects', 'projects.title', FolderI
 const toolsDestination: Destination = ['/tools', 'tools.title', WrenchIcon];
 /** Power features: connecting VoiceStudio to other apps and watching what they ask of it. */
 const automateDestinations: Destination[] = [
+  ['/audio-studio', 'nav.audio_studio', AudioLinesIcon],
   ['/workflows', 'workflows.title', WorkflowIcon],
   ['/integrations', 'integrationCatalog.title', BlocksIcon],
   ['/api-activity', 'nav.api_activity', ActivityIcon],
@@ -99,6 +101,7 @@ const iconMotion: Record<Destination[0], string> = {
   '/tools': 'tilt',
   '/integrations': 'turn',
   '/api-activity': 'pulse',
+  '/audio-studio': 'wave',
 };
 
 function NavigationLink({

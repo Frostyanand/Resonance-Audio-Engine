@@ -2459,7 +2459,8 @@
     "settings": "Ajustes",
     "design": "Diseño de voz",
     "clone": "Clonación de voz",
-    "automate": "Automatizar"
+    "automate": "Automatizar",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "¡Voz bloqueada! La identidad ahora es consistente en todas las generaciones.",

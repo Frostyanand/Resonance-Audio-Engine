@@ -2483,7 +2483,8 @@
     "design": "Projekt głosu",
     "clone": "Klonowanie głosu",
     "dictation": "Dyktowanie",
-    "automate": "Automatyzacja"
+    "automate": "Automatyzacja",
+    "audio_studio": "Audio Studio"
   },
   "profiles": {
     "locked": "Głos zablokowany! Tożsamość jest teraz spójna we wszystkich pokoleniach.",

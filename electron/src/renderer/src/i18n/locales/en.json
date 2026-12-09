@@ -361,7 +361,8 @@
     "gallery": "Gallery",
     "batch_dub": "Batch Dubbing",
     "transcribe": "Transcribe",
-    "automate": "Automate"
+    "automate": "Automate",
+    "audio_studio": "Audio Studio"
   },
   "backend": {
     "starting": "Starting the local engine…",
