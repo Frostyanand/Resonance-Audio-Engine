@@ -20,5 +20,28 @@ if (Test-Path $PidFile) {
     }
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
+
+# Also reap any orphaned listener or worker trees tied to this repo/port (prevents DataDirectoryBusy).
+try {
+    $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+        if ($c.OwningProcess -gt 0) {
+            & taskkill /F /T /PID $c.OwningProcess 2>$null | Out-Null
+        }
+    }
+} catch {}
+
+try {
+    $normRoot = $ModuleRoot.TrimEnd('\')
+    $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        $cmd = [string]$p.CommandLine
+        if ($cmd -and $cmd.Contains($normRoot) -and ($cmd -match 'backend\.studio\.(headless_host|worker_host|mcp_bridge)')) {
+            & taskkill /F /T /PID $p.ProcessId 2>$null | Out-Null
+        }
+    }
+} catch {}
+
+Remove-Item (Join-Path $DataDir ".runtime.lock") -Force -ErrorAction SilentlyContinue
 Write-Host "[Audio Studio] Stopped cleanly." -ForegroundColor Green
 exit 0
