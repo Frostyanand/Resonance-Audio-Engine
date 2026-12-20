@@ -1295,13 +1295,23 @@ async def v1_conversation_turn(session_id: str, req: ConversationTurnRequest) ->
         pcm = (pcm16.astype(np.float32) / 32767.0)
     else:
         pcm = np.zeros(0, dtype=np.float32)
-    return sess.run_turn_from_audio(
+    result = sess.run_turn_from_audio(
         pcm,
         sample_rate=req.sample_rate,
         user_text_override=req.user_text_override,
         assistant_reply_override=req.assistant_reply_override,
         simulate_barge_in_after_ms=req.simulate_barge_in_after_ms,
     )
+    try:
+        from studio.memfab_hook import log_voice_turn
+
+        u_txt = req.user_text_override or (result.get("user_text") if isinstance(result, dict) else None)
+        a_txt = req.assistant_reply_override or (result.get("assistant_text") or result.get("reply") if isinstance(result, dict) else None)
+        t_idx = result.get("turn_index") if isinstance(result, dict) else None
+        log_voice_turn(session_id, u_txt, a_txt, turn_idx=t_idx)
+    except Exception:
+        pass
+    return result
 
 
 @router.post("/conversation/{session_id}/barge-in")
