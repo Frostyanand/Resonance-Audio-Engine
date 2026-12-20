@@ -439,7 +439,33 @@ class VoiceProfileRegistry:
 
         slug = re.sub(r"[^a-z0-9_]+", "_", clean_name.lower()).strip("_")[:24] or "custom"
         vid = (voice_id or f"clone_{slug}_{uuid.uuid4().hex[:6]}").strip()
-        profile_dir = self.profiles_dir / vid
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$", vid):
+            raise StudioError(
+                f"Invalid voice_id '{vid}': must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}",
+                error_code="invalid_voice_id",
+                stage="voice_profile",
+                retryable=False,
+                status_code=400,
+            )
+        profile_dir = (self.profiles_dir / vid).resolve()
+        if profile_dir.parent != self.profiles_dir.resolve():
+            raise StudioError(
+                "Invalid voice_id path escape",
+                error_code="invalid_voice_id",
+                stage="voice_profile",
+                retryable=False,
+                status_code=400,
+            )
+        with self.db.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM studio_voice_profiles WHERE voice_id = ?", (vid,)).fetchone()
+        if exists:
+            raise StudioError(
+                f"Voice profile '{vid}' already exists",
+                error_code="voice_already_exists",
+                stage="voice_profile",
+                retryable=False,
+                status_code=409,
+            )
         norm_ref = profile_dir / "reference_24k.wav"
 
         qc = inspect_and_prepare_reference(src_path, norm_ref)
