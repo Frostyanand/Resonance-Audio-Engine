@@ -313,7 +313,7 @@ class AudioTranscriber:
             "artifact_uris": [],
         }
 
-        exports = [fmt.lower() for fmt in (export_formats or ["json", "srt", "vtt", "md"])]
+        exports = [fmt.lower() for fmt in (export_formats if export_formats is not None else ["json", "srt", "vtt", "md"])]
         if exports:
             export_dir = self.paths.artifacts_dir / "transcripts"
             export_dir.mkdir(parents=True, exist_ok=True)

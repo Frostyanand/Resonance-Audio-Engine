@@ -1306,8 +1306,11 @@ async def v1_conversation_turn(session_id: str, req: ConversationTurnRequest) ->
         from studio.memfab_hook import log_voice_turn
 
         u_txt = req.user_text_override or (result.get("user_text") if isinstance(result, dict) else None)
-        a_txt = req.assistant_reply_override or (result.get("assistant_text") or result.get("reply") if isinstance(result, dict) else None)
-        t_idx = result.get("turn_index") if isinstance(result, dict) else None
+        a_txt = req.assistant_reply_override or (
+            (result.get("assistant_full_text") or result.get("assistant_heard_text") or result.get("assistant_text") or result.get("reply"))
+            if isinstance(result, dict) else None
+        )
+        t_idx = (result.get("turn_id") if isinstance(result, dict) and result.get("turn_id") is not None else (result.get("turn_index") if isinstance(result, dict) else None))
         log_voice_turn(session_id, u_txt, a_txt, turn_idx=t_idx)
     except Exception:
         pass
