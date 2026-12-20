@@ -120,6 +120,8 @@ class AudioTranscriber:
         hotwords: str = "",
         initial_prompt: str = "",
         use_vad: bool = True,
+        beam_size: int | None = None,
+        word_timestamps: bool = True,
         export_formats: list[str] | None = None,
         job_id: str = "",
         source_artifact_id: str = "",
@@ -206,6 +208,8 @@ class AudioTranscriber:
                 language,
                 hotwords,
                 initial_prompt,
+                f"bs={beam_size or 5}",
+                f"wt={bool(word_timestamps)}",
             )
             cached = self.cache.get("asr_chunks", chunk_key)
             if cached is not None:
@@ -222,15 +226,18 @@ class AudioTranscriber:
                     resolved_device = str(load_res.get("device") or target_dev)
                     loaded_worker = True
 
+                inf_payload: dict[str, Any] = {
+                    "wav_b64": self._encode_wav_b64(seg.samples),
+                    "language": language,
+                    "hotwords": hotwords,
+                    "initial_prompt": initial_prompt,
+                    "word_timestamps": bool(word_timestamps),
+                }
+                if beam_size is not None:
+                    inf_payload["beam_size"] = int(beam_size)
                 inf_res = self.workers.infer(
                     chosen_model,
-                    {
-                        "wav_b64": self._encode_wav_b64(seg.samples),
-                        "language": language,
-                        "hotwords": hotwords,
-                        "initial_prompt": initial_prompt,
-                        "word_timestamps": True,
-                    },
+                    inf_payload,
                     auto_load=True,
                 )
                 chunk_out = dict(inf_res.get("result") or {})

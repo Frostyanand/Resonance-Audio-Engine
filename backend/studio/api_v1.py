@@ -482,6 +482,8 @@ class TranscribeRequest(BaseModel):
     hotwords: str = Field(default="", max_length=512)
     initial_prompt: str = Field(default="", max_length=512)
     use_vad: bool = True
+    beam_size: int | None = Field(default=None, ge=1, le=10)
+    word_timestamps: bool = True
     export_formats: list[str] = Field(default_factory=lambda: ["json", "srt", "vtt", "md"])
 
 
@@ -1149,6 +1151,8 @@ async def v1_transcribe(req: TranscribeRequest) -> dict[str, Any]:
         hotwords=req.hotwords,
         initial_prompt=req.initial_prompt,
         use_vad=req.use_vad,
+        beam_size=req.beam_size,
+        word_timestamps=req.word_timestamps,
         export_formats=req.export_formats,
         source_artifact_id=req.artifact_id,
     )
