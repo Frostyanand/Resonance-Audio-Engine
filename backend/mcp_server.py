@@ -883,6 +883,25 @@ def create_mcp_server(app=None):
         from services.network_share import backend_self_url
         return backend_self_url()
 
+    def _ensure_core_audio_awake() -> None:
+        """Ask Jarvis Core to lazily wake audio-engine when idle/stopped, and refresh TTL."""
+        core_url = os.environ.get("JARVIS_CORE_URL", "").strip().rstrip("/")
+        if not core_url or os.environ.get("OMNIVOICE_API_URL", "").strip():
+            return
+        try:
+            import urllib.request
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"{core_url}/v1/services/audio-engine/ensure",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=50):
+                pass
+        except Exception as exc:
+            logger.debug("Core ensure audio-engine failed: %s", exc)
+
     def _client(timeout: float) -> "httpx.AsyncClient":
         import httpx
         request = _current_http_request(mcp)
@@ -922,6 +941,7 @@ def create_mcp_server(app=None):
                 headers=headers,
                 params=_http_backend_params(request),
             )
+        _ensure_core_audio_awake()
         base = _api_base()
         from urllib.parse import urlparse
         parsed = urlparse(base)
