@@ -45,7 +45,7 @@ $proc = Start-Process -FilePath $VenvPy `
 $ready = $false
 for ($i = 0; $i -lt 45; $i++) {
     if ($proc.HasExited) {
-        $errTail = if (Test-Path $errLog) { Get-Content $errLog -Tail 25 -Raw } else { "" }
+        $errTail = if (Test-Path $errLog) { (Get-Content $errLog -Tail 25) -join "`n" } else { "" }
         throw "Audio Studio headless host exited early (code $($proc.ExitCode)). $errTail"
     }
     try {

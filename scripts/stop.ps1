@@ -43,5 +43,7 @@ try {
 } catch {}
 
 Remove-Item (Join-Path $DataDir ".runtime.lock") -Force -ErrorAction SilentlyContinue
+$stopVoice = Join-Path $ScriptDir "stop_voice.ps1"
+if (Test-Path $stopVoice) { & $stopVoice }
 Write-Host "[Audio Studio] Stopped cleanly." -ForegroundColor Green
 exit 0
