@@ -38,6 +38,8 @@ _VOICE_TO_TINY: dict[str, str] = {
 }
 
 _VOICE_TO_KOKORO: dict[str, tuple[str, str]] = {
+    "jarvis_british_male_en": ("bm_daniel", "en-gb"),
+    "jarvis_british_george_en": ("bm_george", "en-gb"),
     "jarvis_calm_en": ("am_michael", "en-us"),
     "jarvis_warm_en": ("af_heart", "en-us"),
     "jarvis_british_en": ("bf_emma", "en-gb"),
@@ -120,11 +122,11 @@ class VoiceRuntime:
             return self._tiny_tts
 
     def _ensure_tts(self) -> Any:
-        # Prefer Torch-free TinyTTSOnnx (~0.6s load, ~60-180ms infer) when installed; fall back to Kokoro.
-        tiny = self._ensure_tiny_tts()
-        if tiny is not None:
-            return tiny
-        return self._ensure_kokoro()
+        # Preload natural Kokoro ONNX (pinned to P-cores, 0 MB VRAM).
+        kokoro = self._ensure_kokoro()
+        if kokoro is not None:
+            return kokoro
+        return self._ensure_tiny_tts()
 
     def _ensure_kokoro(self) -> Any:
         if self._kokoro is not None:
@@ -196,7 +198,7 @@ class VoiceRuntime:
             "asr_ready": self._whisper is not None,
             "tts_error": self._tts_error or None,
             "asr_error": self._asr_error or None,
-            "model_tts": "studio/indic-tiny-tts-english" if self._tiny_tts is not None else "studio/kokoro-int8-en",
+            "model_tts": "studio/kokoro-int8-en" if self._kokoro is not None else "studio/indic-tiny-tts-english",
             "model_asr": "studio/faster-whisper-small",
             "pid": os.getpid(),
         }
@@ -274,8 +276,8 @@ class VoiceRuntime:
         self,
         *,
         text: str,
-        voice_id: str = "jarvis_indian_male_en",
-        speed: float = 1.0,
+        voice_id: str = "jarvis_british_male_en",
+        speed: float = 1.06,
         save_file: bool = True,
     ) -> dict[str, Any]:
         clean = str(text or "").strip()
@@ -283,26 +285,32 @@ class VoiceRuntime:
             raise ValueError("TTS text cannot be empty")
         t0 = time.perf_counter()
 
-        spd = max(0.5, min(2.0, float(speed or 1.0)))
-        if voice_id in _VOICE_TO_KOKORO:
+        spd = max(0.5, min(2.0, float(speed or 1.06)))
+        if voice_id in _VOICE_TO_TINY:
+            tiny = self._ensure_tiny_tts()
+            if tiny is None:
+                raise RuntimeError(self._tts_error or "Indic Tiny TTS unavailable")
+            spk = _VOICE_TO_TINY[voice_id]
+            with self._tts_infer_lock:
+                samples = tiny.synthesize(clean, voice=spk, speed=max(0.6, min(1.8, spd)))
+                sr = int(tiny.sample_rate)
+        else:
             kokoro = self._ensure_kokoro()
             if kokoro is None:
-                raise RuntimeError(self._tts_error or "Kokoro TTS unavailable")
-            speaker, lang = _VOICE_TO_KOKORO[voice_id]
-            with self._tts_infer_lock:
-                samples, sr = kokoro.create(clean, voice=speaker, speed=spd, lang=lang)
-        else:
-            tiny = self._ensure_tiny_tts()
-            if tiny is not None:
-                spk = _VOICE_TO_TINY.get(voice_id, "male")
+                tiny = self._ensure_tiny_tts()
+                if tiny is None:
+                    raise RuntimeError(self._tts_error or "No TTS runtime available")
                 with self._tts_infer_lock:
-                    samples = tiny.synthesize(clean, voice=spk, speed=max(0.6, min(1.8, spd)))
+                    samples = tiny.synthesize(clean, voice="male", speed=max(0.6, min(1.8, spd)))
                     sr = int(tiny.sample_rate)
             else:
-                kokoro = self._ensure_kokoro()
-                if kokoro is None:
-                    raise RuntimeError(self._tts_error or "No TTS runtime available")
-                speaker, lang = _VOICE_TO_KOKORO.get(voice_id, ("am_michael", "en-us"))
+                if voice_id in _VOICE_TO_KOKORO:
+                    speaker, lang = _VOICE_TO_KOKORO[voice_id]
+                elif "_" in voice_id and voice_id.startswith(("af_", "am_", "bf_", "bm_", "ef_", "em_", "hf_", "hm_", "jf_", "jm_", "if_", "im_", "zf_", "zm_", "pf_", "pm_")):
+                    speaker = voice_id
+                    lang = "en-gb" if voice_id.startswith(("bf_", "bm_")) else "en-us"
+                else:
+                    speaker, lang = ("bm_daniel", "en-gb")
                 with self._tts_infer_lock:
                     samples, sr = kokoro.create(clean, voice=speaker, speed=spd, lang=lang)
 

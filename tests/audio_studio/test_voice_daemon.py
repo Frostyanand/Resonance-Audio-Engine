@@ -28,7 +28,7 @@ class _FakeTinyTts:
 
 class _FakeKokoro:
     def create(self, text: str, *, voice: str, speed: float, lang: str):
-        assert voice in {"am_michael", "af_heart", "bf_emma"}
+        assert voice in {"am_michael", "af_heart", "bf_emma", "bm_daniel", "bm_george"}
         assert lang in {"en-us", "en-gb"}
         return np.zeros(2400, dtype=np.float32), 24000
 
@@ -78,7 +78,7 @@ def test_voice_daemon_http_roundtrip(tmp_path: Path) -> None:
         assert health["tts_ready"] is True
         assert health["asr_ready"] is True
 
-        for vid in ("jarvis_calm_en", "jarvis_indian_male_en"):
+        for vid in ("jarvis_calm_en", "jarvis_british_male_en", "jarvis_indian_male_en"):
             req_tts = urllib.request.Request(
                 f"http://127.0.0.1:{port}/tts",
                 data=json.dumps({"text": "Test speech output.", "voice_id": vid}).encode("utf-8"),
