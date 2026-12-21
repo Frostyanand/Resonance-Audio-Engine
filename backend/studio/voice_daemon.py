@@ -28,12 +28,19 @@ from .paths import resolve_studio_paths
 
 DEFAULT_VOICE_PORT = 11461
 
+_VOICE_TO_TINY: dict[str, str] = {
+    "jarvis_fast_en": "male",
+    "jarvis_fast_warm_en": "female",
+    "jarvis_indian_male_en": "male",
+    "jarvis_indian_en": "female",
+    "male": "male",
+    "female": "female",
+}
+
 _VOICE_TO_KOKORO: dict[str, tuple[str, str]] = {
     "jarvis_calm_en": ("am_michael", "en-us"),
     "jarvis_warm_en": ("af_heart", "en-us"),
     "jarvis_british_en": ("bf_emma", "en-gb"),
-    "jarvis_indian_en": ("af_heart", "en-us"),
-    "jarvis_indian_male_en": ("am_michael", "en-us"),
 }
 
 
@@ -52,15 +59,18 @@ class VoiceRuntime:
         asr_model_dir: Path,
         tts_model_dir: Path,
         artifacts_dir: Path,
+        tiny_tts_dir: Path | None = None,
         preload_asr: bool = True,
         cpu_threads: int | None = None,
     ) -> None:
         self.asr_model_dir = asr_model_dir
         self.tts_model_dir = tts_model_dir
+        self.tiny_tts_dir = tiny_tts_dir or (tts_model_dir.parent / "studio_indic-tiny-tts-english")
         self.artifacts_dir = artifacts_dir
         self.preload_asr = preload_asr
-        self.cpu_threads = cpu_threads or min(8, max(4, (os.cpu_count() or 4) // 2))
+        self.cpu_threads = cpu_threads or min(6, max(4, (os.cpu_count() or 4) // 2))
 
+        self._tiny_tts: Any = None
         self._kokoro: Any = None
         self._tts_lock = threading.Lock()
         self._tts_infer_lock = threading.Lock()
@@ -83,21 +93,61 @@ class VoiceRuntime:
 
         threading.Thread(target=_warm_all, name="voice-warm-loader", daemon=True).start()
 
+    def _ensure_tiny_tts(self) -> Any:
+        if self._tiny_tts is not None:
+            return self._tiny_tts
+        with self._tts_lock:
+            if self._tiny_tts is not None:
+                return self._tiny_tts
+            try:
+                if not (self.tiny_tts_dir / "onnx" / "text_encoder.onnx").is_file():
+                    raise FileNotFoundError(f"Missing TinyTTS ONNX assets in {self.tiny_tts_dir}")
+                mdir_str = str(self.tiny_tts_dir)
+                if mdir_str not in sys.path:
+                    sys.path.insert(0, mdir_str)
+                from indic_tiny_tts.export.onnx_infer import TinyTTSOnnx
+
+                tts = TinyTTSOnnx(self.tiny_tts_dir, threads=min(4, self.cpu_threads))
+                try:
+                    tts.synthesize("Ready.", voice="male")
+                except Exception:
+                    pass
+                self._tiny_tts = tts
+                self._tts_error = ""
+                self._tts_ready.set()
+            except Exception as exc:
+                self._tts_error = f"{type(exc).__name__}: {exc}"
+            return self._tiny_tts
+
     def _ensure_tts(self) -> Any:
+        # Prefer Torch-free TinyTTSOnnx (~0.6s load, ~60-180ms infer) when installed; fall back to Kokoro.
+        tiny = self._ensure_tiny_tts()
+        if tiny is not None:
+            return tiny
+        return self._ensure_kokoro()
+
+    def _ensure_kokoro(self) -> Any:
         if self._kokoro is not None:
             return self._kokoro
         with self._tts_lock:
             if self._kokoro is not None:
                 return self._kokoro
             try:
+                import onnxruntime as ort
                 from kokoro_onnx import Kokoro
 
                 onnx_path = self.tts_model_dir / "kokoro-v1.0.int8.onnx"
                 voices_path = self.tts_model_dir / "voices-v1.0.bin"
                 if not onnx_path.is_file() or not voices_path.is_file():
                     raise FileNotFoundError(f"Missing Kokoro assets in {self.tts_model_dir}")
-                kokoro = Kokoro(str(onnx_path), str(voices_path))
-                # Warm ONNX execution graph once so the first user reply stays snappy.
+                # Keep ONNX Runtime on P-cores (threads=min(6,...)) so E-cores don't stall synthesis.
+                so = ort.SessionOptions()
+                so.intra_op_num_threads = min(6, self.cpu_threads)
+                so.inter_op_num_threads = 1
+                kokoro = Kokoro.from_session(
+                    ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"]),
+                    str(voices_path),
+                )
                 try:
                     kokoro.create("Ready.", voice="am_michael", speed=1.0, lang="en-us")
                 except Exception:
@@ -142,17 +192,17 @@ class VoiceRuntime:
             "ok": True,
             "device": "cpu",
             "vram_mb": 0,
-            "tts_ready": self._kokoro is not None,
+            "tts_ready": (self._tiny_tts is not None) or (self._kokoro is not None),
             "asr_ready": self._whisper is not None,
             "tts_error": self._tts_error or None,
             "asr_error": self._asr_error or None,
-            "model_tts": "studio/kokoro-int8-en",
+            "model_tts": "studio/indic-tiny-tts-english" if self._tiny_tts is not None else "studio/kokoro-int8-en",
             "model_asr": "studio/faster-whisper-small",
             "pid": os.getpid(),
         }
 
     def prewarm(self, *, wait: bool = False) -> dict[str, Any]:
-        if self._kokoro is None:
+        if self._tiny_tts is None and self._kokoro is None:
             threading.Thread(target=self._ensure_tts, daemon=True).start()
         if self._whisper is None and not self._asr_started:
             threading.Thread(target=self._ensure_asr, daemon=True).start()
@@ -224,7 +274,7 @@ class VoiceRuntime:
         self,
         *,
         text: str,
-        voice_id: str = "jarvis_calm_en",
+        voice_id: str = "jarvis_indian_male_en",
         speed: float = 1.0,
         save_file: bool = True,
     ) -> dict[str, Any]:
@@ -232,14 +282,30 @@ class VoiceRuntime:
         if not clean:
             raise ValueError("TTS text cannot be empty")
         t0 = time.perf_counter()
-        kokoro = self._ensure_tts()
-        if kokoro is None:
-            raise RuntimeError(self._tts_error or "Kokoro TTS unavailable")
 
-        speaker, lang = _VOICE_TO_KOKORO.get(voice_id, (voice_id if "_" in voice_id else "am_michael", "en-us"))
         spd = max(0.5, min(2.0, float(speed or 1.0)))
-        with self._tts_infer_lock:
-            samples, sr = kokoro.create(clean, voice=speaker, speed=spd, lang=lang)
+        if voice_id in _VOICE_TO_KOKORO:
+            kokoro = self._ensure_kokoro()
+            if kokoro is None:
+                raise RuntimeError(self._tts_error or "Kokoro TTS unavailable")
+            speaker, lang = _VOICE_TO_KOKORO[voice_id]
+            with self._tts_infer_lock:
+                samples, sr = kokoro.create(clean, voice=speaker, speed=spd, lang=lang)
+        else:
+            tiny = self._ensure_tiny_tts()
+            if tiny is not None:
+                spk = _VOICE_TO_TINY.get(voice_id, "male")
+                with self._tts_infer_lock:
+                    samples = tiny.synthesize(clean, voice=spk, speed=max(0.6, min(1.8, spd)))
+                    sr = int(tiny.sample_rate)
+            else:
+                kokoro = self._ensure_kokoro()
+                if kokoro is None:
+                    raise RuntimeError(self._tts_error or "No TTS runtime available")
+                speaker, lang = _VOICE_TO_KOKORO.get(voice_id, ("am_michael", "en-us"))
+                with self._tts_infer_lock:
+                    samples, sr = kokoro.create(clean, voice=speaker, speed=spd, lang=lang)
+
         arr = np.asarray(samples, dtype=np.float32)
         pcm16 = np.clip(np.nan_to_num(arr, nan=0.0) * 32767.0, -32768.0, 32767.0).astype(np.int16)
 

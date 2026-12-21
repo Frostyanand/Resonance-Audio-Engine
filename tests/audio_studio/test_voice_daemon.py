@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
 import sys
 import threading
-import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import soundfile as sf
 
 _MOD_ROOT = Path(__file__).resolve().parents[2]
 _BACKEND_DIR = _MOD_ROOT / "backend"
@@ -19,6 +16,14 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from studio.voice_daemon import VoiceRuntime, _make_handler, _ThreadedHTTPServer
+
+
+class _FakeTinyTts:
+    sample_rate = 24000
+
+    def synthesize(self, text: str, *, voice: str, speed: float):
+        assert voice in {"male", "female"}
+        return np.zeros(2400, dtype=np.float32)
 
 
 class _FakeKokoro:
@@ -52,6 +57,7 @@ def test_voice_daemon_http_roundtrip(tmp_path: Path) -> None:
     (tts_dir / "voices-v1.0.bin").write_bytes(b"stub")
 
     rt = VoiceRuntime(asr_model_dir=asr_dir, tts_model_dir=tts_dir, artifacts_dir=tmp_path / "artifacts", preload_asr=False)
+    rt._tiny_tts = _FakeTinyTts()
     rt._kokoro = _FakeKokoro()
     rt._whisper = _FakeWhisper()
     rt._tts_ready.set()
@@ -72,24 +78,23 @@ def test_voice_daemon_http_roundtrip(tmp_path: Path) -> None:
         assert health["tts_ready"] is True
         assert health["asr_ready"] is True
 
-        req_tts = urllib.request.Request(
-            f"http://127.0.0.1:{port}/tts",
-            data=json.dumps({"text": "Test speech output.", "voice_id": "jarvis_calm_en"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req_tts, timeout=3) as r:
-            tts_out = json.loads(r.read().decode("utf-8"))
-        assert tts_out["ok"] is True
-        assert Path(tts_out["audio_path"]).is_file()
-        assert len(base64.b64decode(tts_out["wav_b64"])) > 44
+        for vid in ("jarvis_calm_en", "jarvis_indian_male_en"):
+            req_tts = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tts",
+                data=json.dumps({"text": "Test speech output.", "voice_id": vid}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_tts, timeout=3) as r:
+                tts_out = json.loads(r.read().decode("utf-8"))
+            assert tts_out["ok"] is True
+            assert Path(tts_out["audio_path"]).is_file()
+            assert len(base64.b64decode(tts_out["wav_b64"])) > 44
 
-        buf = io.BytesIO()
-        sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
-        wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        pcm = np.zeros(1600, dtype=np.float32).tobytes()
         req_asr = urllib.request.Request(
             f"http://127.0.0.1:{port}/transcribe",
-            data=json.dumps({"wav_b64": wav_b64, "language": "en", "beam_size": 1}).encode("utf-8"),
+            data=json.dumps({"pcm_f32_b64": base64.b64encode(pcm).decode("ascii"), "language": "en", "beam_size": 1}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
