@@ -33,6 +33,18 @@ class _FakeKokoro:
         return np.zeros(2400, dtype=np.float32), 24000
 
 
+class _FakeKitten:
+    def create(self, text: str, *, voice: str, speed: float):
+        assert voice in {"Hugo", "Jasper", "Bruno", "Leo"}
+        return np.zeros(2400, dtype=np.float32), 24000
+
+
+class _FakePiper:
+    def create(self, text: str, *, sid: int, speed: float):
+        assert 0 <= sid <= 7
+        return np.zeros(2205, dtype=np.float32), 22050
+
+
 class _FakeSeg:
     def __init__(self, text: str) -> None:
         self.text = text
@@ -59,6 +71,8 @@ def test_voice_daemon_http_roundtrip(tmp_path: Path) -> None:
     rt = VoiceRuntime(asr_model_dir=asr_dir, tts_model_dir=tts_dir, artifacts_dir=tmp_path / "artifacts", preload_asr=False)
     rt._tiny_tts = _FakeTinyTts()
     rt._kokoro = _FakeKokoro()
+    rt._kitten_tts = _FakeKitten()
+    rt._piper_tts = _FakePiper()
     rt._whisper = _FakeWhisper()
     rt._tts_ready.set()
     rt._asr_ready.set()
@@ -78,7 +92,15 @@ def test_voice_daemon_http_roundtrip(tmp_path: Path) -> None:
         assert health["tts_ready"] is True
         assert health["asr_ready"] is True
 
-        for vid in ("jarvis_calm_en", "jarvis_british_male_en", "jarvis_indian_male_en"):
+        for vid in (
+            "jarvis_calm_en",
+            "jarvis_british_male_en",
+            "jarvis_indian_male_en",
+            "jarvis_kitten_hugo_en",
+            "jarvis_piper_s3_en",
+            "jarvis_piper_s4_en",
+            "jarvis_piper_s7_en",
+        ):
             req_tts = urllib.request.Request(
                 f"http://127.0.0.1:{port}/tts",
                 data=json.dumps({"text": "Test speech output.", "voice_id": vid}).encode("utf-8"),

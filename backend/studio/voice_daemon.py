@@ -1,17 +1,19 @@
-"""Slim standalone CPU-only voice daemon (`kokoro-onnx` + `faster-whisper`, `0 MB VRAM`).
+"""Slim standalone CPU-only voice daemon (`kokoro-onnx` + KittenTTS ONNX + Piper VITS + `faster-whisper`, `0 MB VRAM`).
 
 Bypasses the 35-second heavy PyTorch/FastAPI Studio boot path so interactive mic
-transcription and first-sentence Kokoro TTS remain hot in ~0.95 GB CPU RAM
-without evicting GPU LLM workloads or spawning subprocesses per request.
+transcription and first-sentence TTS remain hot in CPU RAM without evicting GPU
+LLM workloads or spawning subprocesses per request.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import socketserver
 import sys
@@ -40,10 +42,214 @@ _VOICE_TO_TINY: dict[str, str] = {
 _VOICE_TO_KOKORO: dict[str, tuple[str, str]] = {
     "jarvis_british_male_en": ("bm_daniel", "en-gb"),
     "jarvis_british_george_en": ("bm_george", "en-gb"),
+    "jarvis_british_lewis_en": ("bm_lewis", "en-gb"),
     "jarvis_calm_en": ("am_michael", "en-us"),
     "jarvis_warm_en": ("af_heart", "en-us"),
     "jarvis_british_en": ("bf_emma", "en-gb"),
 }
+
+_VOICE_TO_KITTEN: dict[str, str] = {
+    "jarvis_kitten_hugo_en": "Hugo",
+    "kitten_hugo": "Hugo",
+    "hugo": "Hugo",
+    "jarvis_kitten_jasper_en": "Jasper",
+    "kitten_jasper": "Jasper",
+    "jarvis_kitten_bruno_en": "Bruno",
+    "jarvis_kitten_leo_en": "Leo",
+}
+
+_VOICE_TO_PIPER: dict[str, int] = {
+    "jarvis_piper_s3_en": 3,
+    "piper_s3": 3,
+    "s3": 3,
+    "jarvis_piper_s4_en": 4,
+    "piper_s4": 4,
+    "s4": 4,
+    "jarvis_piper_s7_en": 7,
+    "piper_s7": 7,
+    "s7": 7,
+    "jarvis_piper_s0_en": 0,
+    "jarvis_piper_s1_en": 1,
+    "jarvis_piper_s2_en": 2,
+    "jarvis_piper_s5_en": 5,
+    "jarvis_piper_s6_en": 6,
+}
+
+_KITTEN_IPA_SYMBOLS = (
+    "$",
+    *list(';:,.!?¡¿—…"«»"" '),
+    *list("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"),
+    *list("ɑɐɒæɓʙβɔɕçɗɖðʤəɘɚɛɜɝɞɟʄɡɠɢʛɦɧħɥʜɨɪʝɭɬɫɮʟɱɯɰŋɳɲɴøɵɸθœɶʘɹɺɾɻʀʁɽʂʃʈʧʉʊʋⱱʌɣɤʍχʎʏʑʐʒʔʡʕʢǀǁǂǃˈˌːˑʼʴʰʱʲʷˠˤ˞↓↑→↗↘'̩'ᵻ"),
+)
+_KITTEN_TOKEN_MAP: dict[str, int] = {ch: idx for idx, ch in enumerate(_KITTEN_IPA_SYMBOLS)}
+
+
+def _load_kitten_preprocessor() -> Any:
+    """Import kittentts.preprocess directly without triggering kittentts.__init__ (which pulls torch via misaki)."""
+    try:
+        spec = importlib.util.find_spec("kittentts")
+        if spec and spec.origin:
+            prep_path = Path(spec.origin).parent / "preprocess.py"
+            if prep_path.is_file():
+                pspec = importlib.util.spec_from_file_location("_kitten_preprocess_only", prep_path)
+                if pspec and pspec.loader:
+                    mod = importlib.util.module_from_spec(pspec)
+                    pspec.loader.exec_module(mod)
+                    return mod.TextPreprocessor(remove_punctuation=False)
+    except Exception:
+        pass
+    return None
+
+
+def _chunk_kitten_text(text: str, max_len: int = 400) -> list[str]:
+    """Split text into sentence-sized chunks matching KittenTTS punctuation rules."""
+    def _ensure_punct(chunk: str) -> str:
+        c = chunk.strip()
+        if c and c[-1] not in ".!?,;:":
+            c += ","
+        return c
+
+    chunks: list[str] = []
+    for sentence in re.split(r"[.!?]+", text):
+        s = sentence.strip()
+        if not s:
+            continue
+        if len(s) <= max_len:
+            chunks.append(_ensure_punct(s))
+        else:
+            cur = ""
+            for word in s.split():
+                if len(cur) + len(word) + 1 <= max_len:
+                    cur = f"{cur} {word}".strip()
+                else:
+                    if cur:
+                        chunks.append(_ensure_punct(cur))
+                    cur = word
+            if cur:
+                chunks.append(_ensure_punct(cur))
+    return chunks or [_ensure_punct(text)]
+
+
+class _KittenNanoOnnx:
+    """Zero-torch KittenTTS Nano v0.8 ONNX runtime using espeakng-loader + P-core threads."""
+
+    sample_rate = 24000
+
+    def __init__(self, model_dir: Path, threads: int = 6) -> None:
+        import espeakng_loader
+        import onnxruntime as ort
+        import phonemizer
+        from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+        cfg_path = model_dir / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+        onnx_path = model_dir / str(cfg.get("model_file") or "kitten_tts_nano_v0_8.onnx")
+        voices_path = model_dir / str(cfg.get("voices") or "voices.npz")
+        if not onnx_path.is_file() or not voices_path.is_file():
+            try:
+                import shutil
+                from huggingface_hub import hf_hub_download
+
+                model_dir.mkdir(parents=True, exist_ok=True)
+                for fn in ("config.json", "kitten_tts_nano_v0_8.onnx", "voices.npz"):
+                    src = Path(hf_hub_download("KittenML/kitten-tts-nano-0.8-int8", fn))
+                    shutil.copy2(src, model_dir / fn)
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+                onnx_path = model_dir / str(cfg.get("model_file") or "kitten_tts_nano_v0_8.onnx")
+                voices_path = model_dir / str(cfg.get("voices") or "voices.npz")
+            except Exception:
+                pass
+        if not onnx_path.is_file() or not voices_path.is_file():
+            raise FileNotFoundError(f"Missing KittenTTS Nano assets in {model_dir}")
+
+        EspeakWrapper.set_library(espeakng_loader.get_library_path())
+        EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = min(6, max(1, int(threads)))
+        so.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+        self.voices = np.load(str(voices_path))
+        self.speed_priors: dict[str, float] = dict(cfg.get("speed_priors") or {})
+        self.voice_aliases: dict[str, str] = dict(cfg.get("voice_aliases") or {})
+        self.phonemizer = phonemizer.backend.EspeakBackend(
+            language="en-us", preserve_punctuation=True, with_stress=True
+        )
+        self.preprocessor = _load_kitten_preprocessor()
+
+    def create(self, text: str, *, voice: str = "Hugo", speed: float = 1.0) -> tuple[np.ndarray, int]:
+        v_key = self.voice_aliases.get(voice, voice)
+        if v_key not in self.voices:
+            v_key = self.voice_aliases.get("Hugo", "expr-voice-4-m")
+        eff_speed = float(speed) * float(self.speed_priors.get(v_key, 1.0))
+
+        clean = self.preprocessor(text) if self.preprocessor is not None else text
+        chunks = _chunk_kitten_text(clean)
+        pieces: list[np.ndarray] = []
+        voice_bank = self.voices[v_key]
+        for chunk in chunks:
+            phonemes = self.phonemizer.phonemize([chunk])[0]
+            ipa_seq = " ".join(re.findall(r"\w+|[^\w\s]", phonemes))
+            tokens = [0, *(_KITTEN_TOKEN_MAP[ch] for ch in ipa_seq if ch in _KITTEN_TOKEN_MAP), 10, 0]
+            ref_id = min(len(chunk), voice_bank.shape[0] - 1)
+            out = self.session.run(
+                None,
+                {
+                    "input_ids": np.array([tokens], dtype=np.int64),
+                    "style": voice_bank[ref_id : ref_id + 1],
+                    "speed": np.array([eff_speed], dtype=np.float32),
+                },
+            )[0]
+            trimmed = out[..., :-5000] if out.shape[-1] > 6500 else out
+            pieces.append(np.asarray(trimmed, dtype=np.float32).flatten())
+        audio = np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+        return audio, self.sample_rate
+
+
+class _PiperVitsTts:
+    """Fast British-male Piper VITS wrapper powered by sherpa-onnx C++ CPU inference."""
+
+    def __init__(self, model_dir: Path, threads: int = 6) -> None:
+        import sherpa_onnx
+
+        onnx_path = model_dir / "en_GB-southern_english_male-medium.onnx"
+        tokens_path = model_dir / "tokens.txt"
+        data_dir = model_dir / "espeak-ng-data"
+        if not onnx_path.is_file() or not tokens_path.is_file() or not data_dir.is_dir():
+            try:
+                import shutil
+                from huggingface_hub import hf_hub_download, snapshot_download
+
+                model_dir.mkdir(parents=True, exist_ok=True)
+                for fn in ("en_GB-southern_english_male-medium.onnx", "tokens.txt"):
+                    src = Path(hf_hub_download("csukuangfj/vits-piper-en_GB-southern_english_male-medium", fn))
+                    shutil.copy2(src, model_dir / fn)
+                if not data_dir.is_dir():
+                    alan_dir = Path(snapshot_download("csukuangfj/vits-piper-en_GB-alan-medium"))
+                    shutil.copytree(alan_dir / "espeak-ng-data", data_dir)
+            except Exception:
+                pass
+        if not onnx_path.is_file() or not tokens_path.is_file() or not data_dir.is_dir():
+            raise FileNotFoundError(f"Missing Piper en_GB assets in {model_dir}")
+
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=str(onnx_path),
+                    tokens=str(tokens_path),
+                    data_dir=str(data_dir),
+                ),
+                num_threads=min(6, max(1, int(threads))),
+                debug=False,
+                provider="cpu",
+            ),
+            max_num_sentences=1,
+        )
+        self.tts = sherpa_onnx.OfflineTts(cfg)
+
+    def create(self, text: str, *, sid: int = 3, speed: float = 1.0) -> tuple[np.ndarray, int]:
+        gen = self.tts.generate(text, sid=int(sid), speed=float(speed))
+        return np.asarray(gen.samples, dtype=np.float32), int(gen.sample_rate)
 
 
 class _ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
@@ -53,7 +259,7 @@ class _ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
 
 class VoiceRuntime:
-    """Thread-safe container holding preloaded CPU Kokoro TTS and Faster-Whisper ASR."""
+    """Thread-safe container holding CPU TTS (Kokoro, Kitten Nano, Piper en_GB) and Faster-Whisper ASR."""
 
     def __init__(
         self,
@@ -62,18 +268,26 @@ class VoiceRuntime:
         tts_model_dir: Path,
         artifacts_dir: Path,
         tiny_tts_dir: Path | None = None,
+        kitten_tts_dir: Path | None = None,
+        piper_tts_dir: Path | None = None,
+        default_tts_voice: str | None = None,
         preload_asr: bool = True,
         cpu_threads: int | None = None,
     ) -> None:
         self.asr_model_dir = asr_model_dir
         self.tts_model_dir = tts_model_dir
         self.tiny_tts_dir = tiny_tts_dir or (tts_model_dir.parent / "studio_indic-tiny-tts-english")
+        self.kitten_tts_dir = kitten_tts_dir or (tts_model_dir.parent / "studio_kitten-tts-nano-0.8-int8")
+        self.piper_tts_dir = piper_tts_dir or (tts_model_dir.parent / "studio_piper-en_GB-southern_english_male-medium")
+        self.default_tts_voice = (default_tts_voice or os.environ.get("OMNIVOICE_VOICE_DEFAULT") or "").strip()
         self.artifacts_dir = artifacts_dir
         self.preload_asr = preload_asr
         self.cpu_threads = cpu_threads or min(6, max(4, (os.cpu_count() or 4) // 2))
 
         self._tiny_tts: Any = None
         self._kokoro: Any = None
+        self._kitten_tts: Any = None
+        self._piper_tts: Any = None
         self._tts_lock = threading.Lock()
         self._tts_infer_lock = threading.Lock()
         self._tts_ready = threading.Event()
@@ -87,7 +301,7 @@ class VoiceRuntime:
         self._asr_started = False
 
     def start_background_loads(self) -> None:
-        """Load TTS first (~1 s), then warm ASR (~4 s) sequentially to avoid import-lock contention."""
+        """Load active TTS (~0.4-1.0 s), then warm ASR (~4 s) sequentially to avoid import-lock contention."""
         def _warm_all() -> None:
             self._ensure_tts()
             if self.preload_asr:
@@ -121,11 +335,71 @@ class VoiceRuntime:
                 self._tts_error = f"{type(exc).__name__}: {exc}"
             return self._tiny_tts
 
+    def _ensure_kitten_tts(self) -> Any:
+        if self._kitten_tts is not None:
+            return self._kitten_tts
+        with self._tts_lock:
+            if self._kitten_tts is not None:
+                return self._kitten_tts
+            try:
+                kitten = _KittenNanoOnnx(self.kitten_tts_dir, threads=min(6, self.cpu_threads))
+                try:
+                    kitten.create("Ready.", voice="Hugo", speed=1.0)
+                except Exception:
+                    pass
+                self._kitten_tts = kitten
+                self._tts_error = ""
+                self._tts_ready.set()
+            except Exception as exc:
+                self._tts_error = f"{type(exc).__name__}: {exc}"
+                self._tts_ready.set()
+            return self._kitten_tts
+
+    def _ensure_piper_tts(self) -> Any:
+        if self._piper_tts is not None:
+            return self._piper_tts
+        with self._tts_lock:
+            if self._piper_tts is not None:
+                return self._piper_tts
+            try:
+                piper = _PiperVitsTts(self.piper_tts_dir, threads=min(6, self.cpu_threads))
+                try:
+                    piper.create("Ready.", sid=3, speed=1.0)
+                except Exception:
+                    pass
+                self._piper_tts = piper
+                self._tts_error = ""
+                self._tts_ready.set()
+            except Exception as exc:
+                self._tts_error = f"{type(exc).__name__}: {exc}"
+                self._tts_ready.set()
+            return self._piper_tts
+
     def _ensure_tts(self) -> Any:
-        # Preload natural Kokoro ONNX (pinned to P-cores, 0 MB VRAM).
+        pref = self.default_tts_voice
+        if pref in _VOICE_TO_KITTEN:
+            kitten = self._ensure_kitten_tts()
+            if kitten is not None:
+                return kitten
+        elif pref in _VOICE_TO_PIPER:
+            piper = self._ensure_piper_tts()
+            if piper is not None:
+                return piper
+        elif pref in _VOICE_TO_TINY:
+            tiny = self._ensure_tiny_tts()
+            if tiny is not None:
+                return tiny
         kokoro = self._ensure_kokoro()
         if kokoro is not None:
             return kokoro
+        if (self.kitten_tts_dir / "kitten_tts_nano_v0_8.onnx").is_file():
+            kitten = self._ensure_kitten_tts()
+            if kitten is not None:
+                return kitten
+        if (self.piper_tts_dir / "en_GB-southern_english_male-medium.onnx").is_file():
+            piper = self._ensure_piper_tts()
+            if piper is not None:
+                return piper
         return self._ensure_tiny_tts()
 
     def _ensure_kokoro(self) -> Any:
@@ -190,21 +464,44 @@ class VoiceRuntime:
             return self._whisper
 
     def status(self) -> dict[str, Any]:
+        loaded: list[str] = []
+        if self._kokoro is not None:
+            loaded.append("studio/kokoro-int8-en")
+        if self._kitten_tts is not None:
+            loaded.append("studio/kitten-tts-nano-0.8-int8")
+        if self._piper_tts is not None:
+            loaded.append("studio/piper-en_GB-southern_english_male-medium")
+        if self._tiny_tts is not None:
+            loaded.append("studio/indic-tiny-tts-english")
+        active = (
+            loaded[0]
+            if len(loaded) == 1
+            else (
+                "studio/kitten-tts-nano-0.8-int8"
+                if self._kitten_tts is not None and self.default_tts_voice in _VOICE_TO_KITTEN
+                else (
+                    "studio/piper-en_GB-southern_english_male-medium"
+                    if self._piper_tts is not None and self.default_tts_voice in _VOICE_TO_PIPER
+                    else (loaded[0] if loaded else "studio/kokoro-int8-en")
+                )
+            )
+        )
         return {
             "ok": True,
             "device": "cpu",
             "vram_mb": 0,
-            "tts_ready": (self._tiny_tts is not None) or (self._kokoro is not None),
+            "tts_ready": bool(loaded),
             "asr_ready": self._whisper is not None,
             "tts_error": self._tts_error or None,
             "asr_error": self._asr_error or None,
-            "model_tts": "studio/kokoro-int8-en" if self._kokoro is not None else "studio/indic-tiny-tts-english",
+            "model_tts": active,
+            "loaded_tts_models": loaded,
             "model_asr": "studio/faster-whisper-small",
             "pid": os.getpid(),
         }
 
     def prewarm(self, *, wait: bool = False) -> dict[str, Any]:
-        if self._tiny_tts is None and self._kokoro is None:
+        if not (self._tiny_tts or self._kokoro or self._kitten_tts or self._piper_tts):
             threading.Thread(target=self._ensure_tts, daemon=True).start()
         if self._whisper is None and not self._asr_started:
             threading.Thread(target=self._ensure_asr, daemon=True).start()
@@ -286,7 +583,33 @@ class VoiceRuntime:
         t0 = time.perf_counter()
 
         spd = max(0.5, min(2.0, float(speed or 1.06)))
-        if voice_id in _VOICE_TO_TINY:
+        if voice_id in _VOICE_TO_KITTEN:
+            kitten = self._ensure_kitten_tts()
+            if kitten is not None:
+                speaker = _VOICE_TO_KITTEN[voice_id]
+                # KittenTTS Nano's speed_priors already tune conversational cadence; keep near 1.0x unless caller changed sharply.
+                k_spd = max(0.6, min(1.8, spd / 1.06 if abs(spd - 1.06) < 1e-3 else spd))
+                with self._tts_infer_lock:
+                    samples, sr = kitten.create(clean, voice=speaker, speed=k_spd)
+            else:
+                kokoro = self._ensure_kokoro()
+                if kokoro is None:
+                    raise RuntimeError(self._tts_error or "KittenTTS and Kokoro unavailable")
+                with self._tts_infer_lock:
+                    samples, sr = kokoro.create(clean, voice="bm_daniel", speed=spd, lang="en-gb")
+        elif voice_id in _VOICE_TO_PIPER:
+            piper = self._ensure_piper_tts()
+            if piper is not None:
+                sid = _VOICE_TO_PIPER[voice_id]
+                with self._tts_infer_lock:
+                    samples, sr = piper.create(clean, sid=sid, speed=spd)
+            else:
+                kokoro = self._ensure_kokoro()
+                if kokoro is None:
+                    raise RuntimeError(self._tts_error or "Piper and Kokoro unavailable")
+                with self._tts_infer_lock:
+                    samples, sr = kokoro.create(clean, voice="bm_daniel", speed=spd, lang="en-gb")
+        elif voice_id in _VOICE_TO_TINY:
             tiny = self._ensure_tiny_tts()
             if tiny is None:
                 raise RuntimeError(self._tts_error or "Indic Tiny TTS unavailable")
@@ -440,6 +763,7 @@ def serve_voice_daemon(
         asr_model_dir=asr_dir,
         tts_model_dir=tts_dir,
         artifacts_dir=paths.artifacts_dir,
+        default_tts_voice=(os.environ.get("OMNIVOICE_VOICE_DEFAULT") or "jarvis_kitten_hugo_en"),
         preload_asr=preload_asr,
     )
     server_ref: dict[str, Any] = {"port": bind_port}

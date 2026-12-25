@@ -29,6 +29,17 @@ if (-not (Test-Path $VenvPy)) { throw "Missing .venv Python at $VenvPy. Run SETU
 $env:OMNIVOICE_DATA_DIR = $DataDir
 $env:OMNIVOICE_VOICE_PORT = "$Port"
 if (-not $env:OMNIVOICE_VOICE_PRELOAD_ASR) { $env:OMNIVOICE_VOICE_PRELOAD_ASR = "1" }
+if (-not $env:OMNIVOICE_VOICE_DEFAULT -and $UseOuter) {
+    $rtCfgPath = Join-Path $OuterRoot "app\runtime.json"
+    if (Test-Path $rtCfgPath) {
+        try {
+            $rtCfg = Get-Content $rtCfgPath -Raw | ConvertFrom-Json
+            if ($rtCfg.voice -and $rtCfg.voice.tts_voice_command) {
+                $env:OMNIVOICE_VOICE_DEFAULT = [string]$rtCfg.voice.tts_voice_command
+            }
+        } catch {}
+    }
+}
 
 $outLog = Join-Path $LogsDir "voice_daemon.stdout.log"
 $errLog = Join-Path $LogsDir "voice_daemon.stderr.log"
